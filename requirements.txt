@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+httpx[http2]
+httpx2==2.18.4
+selectolax
+bm25s
+flashrank
+tokenizers<0.23
+pdfplumber
+playwright
+python-dateutil
+groq==1.7.0
+pytest

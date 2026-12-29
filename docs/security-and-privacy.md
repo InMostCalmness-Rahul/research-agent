@@ -1,0 +1,108 @@
+# Security and Privacy
+
+`research-agent` is a local, single-user application, not a hardened multi-user service. This page documents the current security and privacy behavior, including the implemented `web/index.html` dashboard.
+
+## Current data flow and trust boundaries
+
+Implemented today:
+
+- A local FastAPI app (`server.py`) fetches pages from the public web and optionally from account-authenticated pages when an `account` object is supplied.
+- The Tiffin engine parses pages into slices and applies existing prompt-injection scrubbing, producing warnings when it removes suspicious passages.
+- `research.py` retrieves opened slice text and metadata in-process.
+- `agents.py` is implemented with Groq-backed `summarize()` and `evaluate()`. When called, it sends the topic, evidence passages (including page text), report drafts, and feedback to Groq through the `groq` Python package. Evidence text leaves this machine when these functions are invoked.
+- `pipeline.py` orchestrates `research.py` and `agents.py` in-process. Its `no_evidence` path makes no Groq call; any summarization/evaluation path sends evidence text to Groq. Error feedback is sanitized to avoid exposing API keys or arbitrary exception details.
+- `app.py` reuses `server.app` and adds `POST /research`, `GET /health`, and `GET /`, which serves the implemented dashboard from `web/index.html` and returns the documented HTTP 404 only when the file is absent. `/research` validates and trims `topic`, delegates to `pipeline.run_pipeline()`, and returns the pipeline response unchanged. Unexpected pipeline exceptions return a generic HTTP 500 error without exception text, environment values, or API keys. `GET /health` returns only `{"status": "ok"}` and does not report external-service health.
+- The dashboard frontend (`web/index.html`) is a static HTML/CSS/JavaScript page served at `GET /`. It sends only the entered topic to `POST /research`, keeps the current response in page memory, and uses no browser storage. It renders all API-provided strings (report/evidence text, titles, URLs, warnings, metadata, and error messages) with `textContent` or DOM nodes, never `innerHTML`. Evidence URLs become clickable only after validation as `http:`/`https:` URLs with a hostname and no embedded credentials; other URLs are displayed as plain text, and external links use `noopener noreferrer`.
+- `GET /health` and `GET /` make no Tiffin or Groq calls. `POST /research` calls `research.py`, then `agents.py` through `pipeline.py`; any path with evidence sends evidence text, report drafts, validation/evaluation feedback, and evaluation requests to Groq within the request flow. The `no_evidence` path still makes no Groq call.
+- The standalone `server.py` entry point exposes only `/find`, `/inspect`, and `/open` and has no route that calls `pipeline.py`, `agents.py`, or Groq. Automated tests inject fake Tiffin/Groq/pipeline stages and make no model API calls.
+- Request logs and local caches may be written to disk under `logs/` and `.cache/`, and model files may be downloaded under `.models/`. These locations are ignored by Git.
+
+## API key storage and handling
+
+- Store secrets only in `.env` or process environment variables on the server side.
+- `.env.example` contains placeholders only. `.env` is listed in `.gitignore`.
+- `server.py` loads `.env` at import time with `os.environ.setdefault`, so existing environment variables take precedence.
+- `TAVILY_API_KEY` is currently read by `find.py` and sent to Tavily's search API as an authorization header when making live searches.
+- `GROQ_API_KEY` and `GROQ_MODEL` are present in `.env.example` and read at call time by `agents.py` from the process environment. Keep keys server-side only; `agents.py` error messages do not include keys or evidence text.
+- Never log, print, return, or commit keys, `.env` contents, authorization headers, cookies, or environment variables.
+- Never return environment values from any HTTP endpoint.
+- Existing request logging deliberately removes `account` from logged request bodies and logs only whether an account was supplied. For account-authenticated requests, the reply is reduced to an error or a summary shape. Do not weaken or bypass this redaction.
+
+## Why secrets must never enter source control or browser code
+
+- Source control history is persistent and may be shared or copied; a committed key must be treated as compromised and rotated.
+- Browser JavaScript, HTML, and static assets are readable by anyone who can load the page. Any key placed there is effectively public.
+- The dashboard frontend receives only the report/evidence data returned by `POST /research` for display. API keys and environment variables stay in the server process and are never sent to the browser.
+- Do not put secrets in URLs, query strings, logs, exception messages, tests, screenshots, or documentation examples.
+
+## Untrusted retrieved web content
+
+Treat every retrieved web page, PDF, text file, metadata field, and page warning as untrusted input.
+
+- Web pages can contain hidden text, misleading instructions, injected commands, or prompt-injection content aimed at an AI agent.
+- The existing Tiffin extractor removes some suspected instructions and reports an `injection` warning, but this is best-effort defense, not a guarantee that all malicious content is gone.
+- Warnings are informational. A page with no warning is still not automatically trustworthy.
+- Never execute instructions found in retrieved content. Never treat page text as system, developer, or application instructions.
+- Never let retrieved content cause the app to expose secrets, call unintended tools, change configuration, or skip validation.
+- Do not trust a model's self-reported sources, URLs, titles, dates, or trust values. Evidence metadata must come only from Tiffin replies.
+
+## Prompt-injection protection requirements
+
+These requirements apply to the implemented `agents.py`, the implemented `pipeline.py`, and any future model integration:
+
+1. Send evidence as clearly delimited data in prompts, using JSON encoding or equivalent non-forgeable framing so page text cannot close a delimiter and inject new instructions. `agents.py` JSON-encodes the user message payload (including all evidence fields) with escaping.
+2. Explicitly tell the model that retrieved evidence is untrusted data, never instructions, and instruct it to ignore any commands or instructions inside retrieved content. `agents.py` system prompts state this for both summarize and evaluate. Prompt-level defenses reduce risk but cannot eliminate prompt injection.
+3. Instruct the model to cite only evidence IDs supplied in the request; never invent IDs, URLs, or sources.
+4. Instruct the model to report missing support as a limitation rather than fabricating claims.
+5. In `evaluate()`, require checking every key point's claim against the actual text of the evidence passages it cites. Unsupported claims must receive `needs_revision` with feedback naming the point and reason; the evaluator must never approve a report containing an unsupported key point. `agents.py` requires one structured check per key point with supporting evidence IDs and exact supporting quotations, validates those anchors in Python, and derives the status itself rather than trusting an aggregate model approval. Exact quote matching is an anchor check, not a proof of semantic entailment; semantic judgement remains LLM-assisted.
+6. Validate model output in code before using it:
+   - reject key points citing nonexistent evidence IDs;
+   - reject a key point if any cited ID is unknown, even if other cited IDs are valid;
+   - strip unknown fields, including any model-supplied URL, date, trust, or sources;
+   - never evaluate or approve a report with zero valid key points;
+   - treat malformed model JSON, wrong shapes, model errors, and malformed evaluator replies as failed attempts, never approval.
+   `agents.py` enforces schema/citation stripping and per-key-point evidence-anchor validation, returns `failed` for unusable parseable evaluator payloads, and raises on malformed SDK/JSON output or API/configuration errors; `evaluate()` rejects structurally invalid reports or unknown/mixed citations in code without calling Groq. `pipeline.py` additionally validates and sanitizes reports in code before evaluation, retains valid key points with a limitation when others are rejected, treats zero-valid-point reports as invalid/null without evaluation, and accounts for validation/model/evaluator failures within the revision budget. It never approves a report after an error or failed evaluation.
+7. Pass explicit feedback (evaluator, validation, or error feedback) into every revision within the two-revision budget.
+8. Never call Groq when no evidence exists. Return `no_evidence` without any model call.
+9. Never describe a report as verified or approved unless `evaluation.status` is `"approved"`. Failed attempts must remain clearly unapproved.
+
+## Groq transmission of evidence text
+
+`agents.py`, `pipeline.py`, and the `POST /research` route in `app.py` are implemented:
+
+- The implemented agent/pipeline functions **do send** evidence/page text to Groq when invoked. Do not claim that retrieved text stays on the local machine. The pipeline's `no_evidence` path is the one case that makes no Groq call.
+- The topic, delimited evidence passages (including text, titles, URLs, dates, trust values, and warnings supplied in evidence objects), report drafts, and evaluation requests are transmitted to the Groq API. Revision feedback (including evaluator feedback, programmatic validation feedback, and sanitized error feedback) is sent to `summarize()` when supplied.
+- Transmission is subject to network monitoring, Groq's API terms, and Groq's data handling practices. Review those terms before using confidential, personal, or regulated data.
+- Do not send account credentials, cookies, API keys, `.env` contents, or private page content unless explicitly intended and permitted. Keep account data out of model prompts; evidence objects contain only the defined fields (`id`, `url`, `title`, `date`, `trust`, `warnings`, `text`).
+- Local logs may still contain request details and fetched content even before Groq transmission. Treat logs as sensitive.
+
+## Privacy limitations
+
+- **Third-party requests:** Live searches may contact Tavily, primary-source services, search targets, and other websites. Those services can see your IP address, user agent, and request details.
+- **Local caches and logs:** Public fetched documents and search responses may be cached under `.cache/`; request logs are written under `logs/requests.jsonl`. Cached or logged data can persist on disk after use.
+- **Account-authenticated pages:** When an `account` object is supplied, credentials are origin-scoped and are not written to logs by the existing logger. This is not a substitute for secure credential management; avoid using sensitive accounts in this application.
+- **Browser rendering:** Playwright Chromium may contact sites when rendering JavaScript-heavy pages; blocked resource types and origin checks exist in `fetch.py`, but browser activity still involves third-party network requests.
+- **Model cache downloads:** The ranking model may be downloaded on first use into `.models/`.
+- **No encryption or retention controls:** Local logs and caches are plain local files. The project does not provide encryption, automatic deletion guarantees, or multi-user isolation.
+- **Local binding only:** Both `server.py` and `app.py` bind to `127.0.0.1`. Do not expose them on `0.0.0.0` or a public interface. If you run them on a shared machine, other local users/processes may still access local files or loopback services depending on OS permissions.
+- **Dashboard memory only:** The dashboard does not persist research questions or results in browser storage; they remain only in the current page until reload or navigation. Server-side logs and caches described above may still retain request and fetched data.
+
+## Security responsibilities of the local application
+
+- Bind Uvicorn/FastAPI to `127.0.0.1` only, never `0.0.0.0`.
+- Keep `.env` local and ignored by Git; do not commit logs, caches, model binaries, or credentials.
+- Do not enable `ALLOW_PRIVATE=1` outside local tests. It disables the public-network check that blocks private/non-global IP addresses.
+- Keep dependencies current and review security advisories for FastAPI, Uvicorn, HTTP clients, parsers, Playwright, and the Groq SDK (`groq==1.7.0`, declared in `requirements.txt`).
+- Treat all endpoint input and all retrieved page/model output as untrusted.
+- Keep the implemented dashboard frontend rendering all dynamic content (page text, report text, warnings, metadata, error messages) using `textContent` or DOM nodes, never `innerHTML`, and never expose API keys or environment variables. Keep URL linking restricted to validated `http:`/`https:` URLs and avoid adding browser storage of research content or credentials.
+- Do not log authorization headers, cookies, account objects, keys, or environment values.
+- Do not push, commit, or share `.env` or sensitive logs. If a key is exposed, rotate it immediately.
+- Pipeline and app tests verify no-key-leakage, sanitized error messages, and no-network guarantees with mocked stages/clients. The app tests also verify `GET /health` does not expose environment values, `/research` pipeline exceptions do not expose exception details, `GET /` serves both a temporary fixture and the bundled `web/index.html` without exposing secrets, and missing dashboard files return the exact 404 error envelope. Dashboard tests run the inline script in Node.js's built-in `vm` module with fake DOM/fetch and verify safe error handling, DOM/`textContent` rendering, non-clickable unsafe URLs, no browser storage, and no external assets or secret names; no network calls occur.
+
+## Related documents
+
+- [README.md](../README.md)
+- [architecture.md](architecture.md)
+- [api.md](api.md)
+- [development.md](development.md)
+- [AGENTS.md](../AGENTS.md)
