@@ -91,6 +91,7 @@ def test_frontend_submits_expected_request_and_renders_approved_result():
     assert ids["results"]["hidden"] is False
 
     assert ids["outcome-title"]["text"] == "Approved"
+    assert ids["outcome-topic"]["text"] == "Topic: rodent traps"
     assert "outcome--approved" in ids["outcome-panel"]["className"]
     assert meta_pairs(ids["outcome-meta"]) == {
         "Status": "Approved",
@@ -324,6 +325,7 @@ def test_frontend_renders_model_content_without_html_interpretation():
     ids = snapshot["ids"]
 
     assert not ({"img", "script", "iframe", "svg", "b"} & set(snapshot["createdTags"]))
+    assert ids["outcome-topic"]["text"] == "Topic: <img src=x onerror=alert(3)> Untrusted topic"
     assert ids["report-title"]["text"] == "<img src=x onerror=alert(1)> Report title"
     assert (
         all_text(ids["key-points"])
@@ -373,6 +375,7 @@ def test_frontend_does_not_make_unsafe_urls_clickable():
     assert not any(href.lower().startswith("file:") for href in all_hrefs)
     assert not any("protocol-relative.example" in href for href in all_hrefs)
     assert not any("relative/path" in href for href in all_hrefs)
+    assert not any("user:pass@example.com" in href for href in all_hrefs)
 
     evidence_text = all_text(ids["evidence-list"])
     for unsafe_url in (
@@ -381,6 +384,7 @@ def test_frontend_does_not_make_unsafe_urls_clickable():
         "file:///C:/secret.txt",
         "//protocol-relative.example/x",
         "relative/path",
+        "https://user:pass@example.com/secret",
     ):
         assert unsafe_url in evidence_text
 

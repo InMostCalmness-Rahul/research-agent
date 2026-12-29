@@ -86,6 +86,22 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+DASHBOARD_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; "
+        "style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; "
+        "connect-src 'self'; "
+        "img-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+}
+
+
 @app.get("/", include_in_schema=False)
 async def dashboard():
     """Serve the static dashboard page from a project-relative path."""
@@ -99,7 +115,11 @@ async def dashboard():
                 }
             },
         )
-    return FileResponse(WEB_INDEX, media_type="text/html")
+    return FileResponse(
+        WEB_INDEX,
+        media_type="text/html",
+        headers=DASHBOARD_SECURITY_HEADERS,
+    )
 
 
 async def _read_json_object(request: Request) -> dict[str, Any] | None:

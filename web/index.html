@@ -16,7 +16,6 @@
       --accent: #1d4ed8;
       --accent-strong: #1e3a8a;
       --accent-soft: #e8efff;
-      --header-bg: #13233a;
       --header-ink: #f8fbff;
       --header-muted: #c9d7eb;
       --approved-ink: #14532d;
@@ -331,6 +330,11 @@
       letter-spacing: 0.08em;
       text-transform: uppercase;
       opacity: 0.8;
+    }
+
+    .outcome-topic {
+      font-weight: 700;
+      overflow-wrap: anywhere;
     }
 
     .outcome-summary {
@@ -655,6 +659,7 @@
       <section id="outcome-panel" class="panel outcome" aria-labelledby="outcome-title">
         <p id="outcome-kicker" class="outcome-kicker"></p>
         <h2 id="outcome-title" tabindex="-1"></h2>
+        <p id="outcome-topic" class="outcome-topic"></p>
         <p id="outcome-summary" class="outcome-summary"></p>
         <dl id="outcome-meta" class="meta-grid"></dl>
       </section>
@@ -703,6 +708,7 @@
       const outcomePanel = document.getElementById("outcome-panel");
       const outcomeKicker = document.getElementById("outcome-kicker");
       const outcomeTitle = document.getElementById("outcome-title");
+      const outcomeTopic = document.getElementById("outcome-topic");
       const outcomeSummary = document.getElementById("outcome-summary");
       const outcomeMeta = document.getElementById("outcome-meta");
       const reportSection = document.getElementById("report-section");
@@ -974,6 +980,7 @@
         outcomePanel.className = "panel outcome";
         outcomeKicker.textContent = "";
         outcomeTitle.textContent = "";
+        outcomeTopic.textContent = "";
         outcomeSummary.textContent = "";
         clearNode(outcomeMeta);
 
@@ -1017,6 +1024,7 @@
         outcomePanel.className = "panel outcome outcome--" + data.status;
         outcomeKicker.textContent = "Evaluation outcome";
         outcomeTitle.textContent = labels[data.status];
+        outcomeTopic.textContent = "Topic: " + data.topic;
 
         if (data.status === "approved") {
           outcomeSummary.textContent =

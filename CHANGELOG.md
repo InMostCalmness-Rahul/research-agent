@@ -4,11 +4,46 @@ No release versions or dates have been assigned. Entries are grouped by complete
 
 ## Unreleased
 
+### Local-use and private-repository preparation (Step 6F, 2026-12-30)
+
+- Expanded `.gitignore` for real environment files, virtual environments, Python/test caches, logs, local databases, temporary/build artifacts, IDE files, and operating-system files while keeping `.env.example` trackable.
+- Clarified `.env.example` with variable descriptions and safe placeholders only; no credentials were copied or added.
+- Updated `README.md`, `AGENTS.md`, and all `docs/` pages to describe the implemented Python/FastAPI/Tiffin/Groq flow, Windows PowerShell setup, the existing local Groq 1.7.0 installation, the 55-second SDK timeout with retries disabled, and current local-use limitations.
+- Recorded the successful Step 6E local integration check without presenting one request as evidence of broad retrieval quality: its approved PEP 8 report used one 35-character evidence passage and made a correspondingly narrow claim.
+- Documented that Tiffin call exceptions can be collapsed into `no_evidence`, synchronous worker threads may continue after timeout/cancellation, and attribution is not a license grant. No upstream licensing permission is asserted.
+- The Step 6D entry below records historical environment state; its note that Groq was not yet installed is superseded by the Step 6E verification above.
+- No application code, dependencies, Tiffin engine files, or Git history were changed in this preparation.
+- Final checks: **629 tests passed**; `pip check` found no broken requirements; `git diff --check` passed (with line-ending normalization warnings); `.env` and `.env.*` are ignored while `.env.example` is not; 33 internal Markdown file links resolved; the tracked/unignored-file scan found no high-confidence secret candidates or local absolute paths. The current six Tiffin SHA-256 values are unchanged from the prior successful comparison to the original checkout; that checkout was not present for a second direct comparison during this pass.
+
+### Full-codebase cleanup and reliability pass (Step 6D)
+
+- Added `REQUEST_TIMEOUT = 55.0` to `agents.py` (just under `pipeline.py`'s 60.0 s wait timeouts) and constructed the client with `Groq(api_key=api_key, timeout=REQUEST_TIMEOUT, max_retries=0)` so SDK retries are disabled and live synchronous SDK calls are bounded to a single timeout window (`pipeline.py` still owns retries within its 3-attempt revision budget). Verified constructor signature against installed `groq==1.7.0`.
+- Added loopback-appropriate security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a strict `Content-Security-Policy` permitting only inline style/script and same-origin `fetch`) when `app.py` serves `web/index.html`.
+- Removed the unused `--header-bg` CSS custom property from `web/index.html` and rendered the already-validated response `topic` safely via `textContent` in `#outcome-topic`.
+- Consolidated duplicated inline fake Groq client setup in `tests/test_pipeline.py`, added SDK timeout assertions in `tests/test_agents.py`, added CSP/security-header assertions in `tests/test_app.py`, and added `outcome-topic` XSS and embedded-credential URL checks in `tests/test_dashboard.py` / `tests/dashboard_harness.js`.
+- Corrected stale documentation: updated `AGENTS.md` to reflect that `groq==1.7.0` is declared in `requirements.txt` (still not installed in `.venv`), clarified the Git-history note below (a local root commit `d97f5e9` exists; no remote is configured and no push has occurred), and aligned architecture, security, development, and README docs with Steps 6B–6D.
+- Verification: complete suite **629 passed** with 0 warnings; `pip check` reported no broken requirements; all six Tiffin engine SHA-256 hashes unchanged. No packages installed; no staging, commits, or pushes performed during Step 6D.
+
+### Harden evidence and citation validation (Step 6C)
+
+- Consolidated evidence-lookup and report validation into `agents.prepare_evidence()` and `agents.validate_and_sanitize_report()` (0-based key-point indexes), shared by `pipeline.py`.
+- Enforced unique (trimmed) `evidence_ids`, unique `supporting_evidence_ids`, unique `supporting_quotes`, and both-direction exact quote anchoring (every supporting evidence ID must have its own exact verbatim quote in its own evidence text when `supported` is `true`).
+- Preserved `agents.summarize()`'s strict contract (raises `AgentValidationError` whenever any key point is invalid) while attaching `sanitized_report` and `feedback` so `pipeline.py` can re-verify and evaluate retained valid points without duplicating validation logic.
+- Aligned duplicate evidence ID handling: `pipeline._evidence_lookup()` now rejects duplicate IDs (returning `no_evidence` with zero model calls) instead of silently keeping the first occurrence.
+- Removed duplicated helper logic in `research.py` (`_date` merged into `_non_empty_string`; `_warnings()` delegates deduplication to `_merge_warnings()`).
+- Added 18 regression tests across `tests/test_agents.py` (+12) and `tests/test_pipeline.py` (+6). Complete suite **627 passed**.
+
+### Non-blocking Groq operations (Step 6B)
+
+- Moved synchronous `summarize`/`evaluate` calls in `pipeline.py` off the event loop via `asyncio.to_thread()` (while awaiting async callables directly).
+- Added `SUMMARIZE_TIMEOUT = 60.0` and `EVALUATE_TIMEOUT = 60.0` (overridable keyword-only args; `None` disables), sanitized `TimeoutError` feedback, and explicit `asyncio.CancelledError` propagation. Documented that timing out or cancelling stops awaiting on the event loop and cannot forcibly terminate an already-running synchronous thread.
+- Added 9 tests in `tests/test_pipeline.py` covering off-loop execution, event-loop responsiveness, async injected stages, timeouts, timeout exhaustion, cancellation, and worker-thread exception sanitization. Complete suite **609 passed**.
+
 ### Test client deprecation warning resolution
 
 - Added `httpx2==2.18.4` to `requirements.txt` and installed it into `.venv` so FastAPI/Starlette's `TestClient` uses Starlette's supported `httpx2` integration instead of emitting `StarletteDeprecationWarning` for falling back to `httpx`. Installation also added pure-Python dependencies `httpcore2==2.18.4` and `truststore==0.10.5`; no existing packages were downgraded or upgraded.
 - Updated `README.md` and `docs/development.md` to list `httpx2==2.18.4`, document its role for `TestClient`, and remove the outdated note that the suite emits the deprecation warning.
-- Verification: complete suite **600 passed** with no warnings; all six Tiffin engine SHA-256 hashes unchanged. No backend/API contracts, engine files, or reference repositories changed; no staging, commits, or pushes.
+- Verification: complete suite **600 passed** with no warnings; all six Tiffin engine SHA-256 hashes unchanged. No backend/API contracts, engine files, or reference repositories changed. *(Historical note: this repository currently has a single initial root commit `d97f5e9` dated `2026-12-30` containing the Step 5B baseline and `httpx2` update; no Git remote is configured and no push has occurred.)*
 
 ### Web dashboard (`web/index.html`, Step 5B)
 

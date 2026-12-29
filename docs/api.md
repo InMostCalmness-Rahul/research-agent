@@ -325,6 +325,8 @@ If an unexpected pipeline exception escapes, the route returns **HTTP 500** with
 
 `evaluation.revisions` is the number of revisions actually performed after the initial report, from `0` to `2`.
 
+**Operational caveat:** `research.py` currently converts Tiffin call exceptions into skipped calls. If that leaves no evidence, the response is `no_evidence`; callers cannot distinguish an empty search from an unexpected internal retrieval failure using this response alone.
+
 ### No-evidence response
 
 ```json

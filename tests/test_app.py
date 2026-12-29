@@ -290,6 +290,12 @@ def test_dashboard_serves_bundled_research_index(client, monkeypatch):
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    csp = response.headers["content-security-policy"]
+    assert "default-src 'none'" in csp
+    assert "connect-src 'self'" in csp
+    assert "frame-ancestors 'none'" in csp
     assert response.content == web_app.WEB_INDEX.read_bytes()
     assert b'id="research-form"' in response.content
     assert b'id="dashboard-script"' in response.content

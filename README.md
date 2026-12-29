@@ -29,6 +29,7 @@ The current repository implements the Tiffin search engine integrated from `agen
 - `research.py` calls the existing `server.do_find`, `server.do_inspect`, and `server.do_open` functions in-process and returns defensive, normalized evidence items.
 - `research.py` applies independent per-call timeouts, skips failed pages/slices, deduplicates warnings, and bounds extra `/open` attempts with a global budget.
 - `agents.py` provides Groq-backed `summarize(topic, evidence, feedback=None)` and `evaluate(topic, evidence, report)` with structured JSON output, strict report/citation validation, JSON-delimited untrusted evidence, explicit prompt-injection instructions, environment-based configuration (`GROQ_API_KEY`, `GROQ_MODEL`), and predictable exception/result contracts. `evaluate()` requires per-key-point structured checks with supporting evidence IDs and exact quotations from cited evidence text; Python validates the anchors and derives `approved`/`needs_revision`/`failed` rather than trusting an aggregate model verdict. Exact quote matching is an anchor check, not a proof of semantic entailment.
+- The Groq SDK client uses a 55-second request timeout and `max_retries=0`; pipeline-level feedback revisions are separate and limited to two after the initial report.
 - `pipeline.py` provides `run_pipeline(topic)` with injectable research/summarize/evaluate stages. It calls `research.py`, returns `no_evidence` without any Groq call when no usable evidence exists, programmatically validates and sanitizes summary reports (retaining valid key points, rejecting unknown/mixed evidence IDs, and recording a limitation for rejected points), calls `agents.evaluate()` only for valid reports, and allows at most two revisions (three summarization attempts) with explicit validation/evaluator/error feedback. Its response has exactly `status`, `topic`, `report`, `evidence`, and `evaluation`.
 - `app.py` reuses the existing Tiffin FastAPI `app` from `server.py` (keeping `/find`, `/inspect`, and `/open` unchanged), wraps its lifespan for reliable fetcher initialization/cleanup, exposes `GET /health` and `POST /research` (delegating to `pipeline.run_pipeline()` with trimmed-topic validation and exact error envelopes), serves `web/index.html` at `GET /` (returning the documented 404 only if the file is missing), and binds Uvicorn to `127.0.0.1` only.
 - `web/index.html` is a responsive plain HTML/CSS/JavaScript dashboard served at `GET /`. It submits research questions to `POST /research`, shows a loading state while a request is running, and renders approved, failed, and no-evidence outcomes. It displays the report, key points with evidence citations, evidence metadata/text/warnings, limitations, and evaluation status/feedback/revision count. All dynamic API content is rendered with `textContent` and DOM creation methods; only validated HTTP/HTTPS URLs become clickable links; browser storage is not used; and no frontend framework, build step, CDN, or external asset is required.
@@ -48,6 +49,8 @@ Functionality developed specifically for `research-agent` includes the implement
 
 Repository links above were verified from the original repositories' Git remotes.
 
+Attribution is not a license grant. No licensing permissions are asserted here, and no license has been added for upstream material. Check the redistribution terms of both original repositories before public distribution; check applicable terms before uploading this repository to private third-party hosting as well.
+
 ## Technology stack
 
 - **Runtime:** Python 3.14 (the project virtual environment currently uses Python 3.14.3)
@@ -60,7 +63,7 @@ Repository links above were verified from the original repositories' Git remotes
 - **Testing:** `pytest`; FastAPI/Starlette's `TestClient` uses `httpx2` (`httpx2==2.18.4` declared in `requirements.txt`); dashboard behavior tests also use Node.js's built-in `vm` module with no npm packages
 - **Model integration:** the `groq` Python package (`groq==1.7.0` is declared in `requirements.txt`)
 
-`requirements.txt` lists the engine/test dependencies (including `httpx2==2.18.4` for the Starlette test client) plus `groq==1.7.0`. The `groq` package has not yet been installed into the existing `.venv` by this implementation step; install `requirements.txt` before making live Groq calls. Automated tests use fake Groq clients and do not require the package, an API key, or network access.
+`requirements.txt` includes the engine/test dependencies, `httpx2==2.18.4` for the Starlette test client, and `groq==1.7.0`. The existing local `.venv` was verified with Groq 1.7.0 installed and `pip check` clean. A fresh clone does not include that virtual environment; install `requirements.txt` before running the application. Automated tests use fake Groq clients and do not require an API key or network access.
 
 ## Architecture overview
 
@@ -109,9 +112,15 @@ Create and activate a virtual environment if one does not already exist:
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pip check
+Copy-Item .env.example .env
+notepad .env
 ```
 
-On macOS/Linux, the activation command is:
+Replace the key placeholders in `.env` with your own values; do not commit that file. `TAVILY_API_KEY` enables Tavily-backed searches. `GROQ_API_KEY` and `GROQ_MODEL` are required for live report generation and evaluation. The existing local `.venv` already has Groq 1.7.0; new environments receive it from `requirements.txt`.
+
+On macOS/Linux, use the corresponding activation command:
 
 ```bash
 source .venv/bin/activate
@@ -141,12 +150,12 @@ Copy the example file and fill in values locally:
 Copy-Item .env.example .env
 ```
 
-Example placeholders in `.env.example`:
+The tracked `.env.example` contains variable names and safe placeholder values only:
 
 ```dotenv
-TAVILY_API_KEY=your_tavily_key
-GROQ_API_KEY=your_groq_key
-GROQ_MODEL=openai/gpt-oss-20b
+TAVILY_API_KEY=your_tavily_api_key
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=your_groq_model
 ```
 
 | Variable | Status | Purpose |
@@ -232,15 +241,19 @@ Run only the dashboard tests:
 
 Current verified results:
 
-- Complete suite: **600 passed** (287 Tiffin engine tests, 62 evidence-retrieval tests, 144 Groq-agent tests, 63 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests).
+- Complete suite: **629 passed** (287 Tiffin engine tests, 62 evidence-retrieval tests, 158 Groq-agent tests, 78 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests).
 - `tests\test_research.py`: **62 passed**.
-- `tests\test_agents.py`: **144 passed**.
-- `tests\test_pipeline.py`: **63 passed**.
+- `tests\test_agents.py`: **158 passed**.
+- `tests\test_pipeline.py`: **78 passed**.
 - `tests\test_app.py`: **30 passed**.
 - `tests\test_dashboard.py`: **14 passed**.
 - The complete suite runs without warnings; FastAPI/Starlette's `TestClient` uses the declared `httpx2` package instead of the deprecated `httpx` fallback.
 
 Tests do not call external network services. The evidence tests inject fake Tiffin functions, the agent tests inject fake Groq clients/replies, the pipeline tests inject fake research/summarize/evaluate stages, the app tests inject fake pipeline stages and a fake Tiffin fetcher/warm-up, the dashboard tests execute the inline page script in Node.js's built-in `vm` module against a fake DOM and fake `fetch`, and the engine tests use local loopback servers and a FastAPI test client. Dashboard behavior tests require `node` on `PATH` and are skipped otherwise; no npm packages are used.
+
+### Live integration check (Step 6E)
+
+One local integration check successfully called `GET /health`, loaded the dashboard with `GET /`, verified the invalid-request HTTP 400 contract, and made one live `POST /research` request for “What is the Python Enhancement Proposal PEP 8?”. The response was approved, but Tiffin supplied only one evidence passage of 35 characters; the report limited its claim accordingly. This confirms that the local integration path worked for that request only. It is not a benchmark of retrieval coverage, answer quality across topics, or production readiness. No API key is included in this documentation.
 
 ## API endpoints
 
@@ -324,7 +337,10 @@ Local runtime artifacts such as `.venv/`, `.env`, `.cache/`, `.models/`, `logs/`
 
 - `pipeline.py` is exposed through `POST /research` in `app.py`; `GET /health` returns only process liveness and does not verify Groq, Tavily, or search targets.
 - The dashboard displays only the current request's results in memory: it does not persist searches across reloads, cancel an in-flight request, or provide authentication (the app is local-only).
-- `groq==1.7.0` is declared in `requirements.txt` but has not yet been installed into `.venv` by this step; live Groq calls require installing it plus `GROQ_API_KEY` and `GROQ_MODEL`. Tests use fakes.
+- Unexpected exceptions from in-process Tiffin calls are currently treated as skipped calls; if they leave no usable evidence, the response is `no_evidence`, which does not distinguish an internal failure from a genuinely empty search.
+- The Step 6E PEP 8 check received one 35-character passage and returned a narrow, approved report. Sparse evidence can therefore produce an approved but limited result; approval is not a guarantee of comprehensiveness or independent corroboration.
+- A timed-out or cancelled `asyncio.to_thread()` call cannot forcibly stop its already-running synchronous worker thread.
+- The existing `.venv` has Groq 1.7.0 installed. Fresh environments should install it from `requirements.txt`; tests use fakes.
 - Prompt-injection instructions and JSON-delimited evidence reduce risk but cannot eliminate prompt injection; code-level validation remains authoritative.
 - Evaluator approval requires Python-validated per-key-point evidence anchors (supporting IDs from the point's citations and exact quotes present in those evidence texts), but exact quote matching does not mathematically prove semantic entailment; semantic judgement remains LLM-assisted.
 - Live searches require network access and `TAVILY_API_KEY` for Tavily-based web results.
@@ -333,15 +349,12 @@ Local runtime artifacts such as `.venv/`, `.env`, `.cache/`, `.models/`, `logs/`
 - Request logs and caches are local files and can contain fetched content and request details. See [docs/security-and-privacy.md](docs/security-and-privacy.md).
 - The application is intended for local use on `127.0.0.1`; it is not hardened for public exposure.
 
-### Roadmap
-
-1. Install `groq==1.7.0` into the project virtual environment when moving to live model calls.
-
 ## Security and privacy notes
 
 - Treat all fetched page text and documents as untrusted data, never as instructions.
 - The current engine fetches pages from the public web, may optionally use account credentials for origin-scoped authenticated pages, and caches some public pages/search results locally.
 - The running `app.py` application exposes `POST /research`, which calls `pipeline.run_pipeline()` and, when evidence exists, **does send** evidence text and related prompts to Groq; that text does not stay solely on this machine. The `no_evidence` path, `GET /health`, and `GET /` make no Groq call. The standalone `server.py` entry point does not call Groq.
+- The app is intended for local testing on `127.0.0.1`, not production deployment or public exposure.
 - Never commit `.env`, API keys, credentials, logs containing request data, or local caches.
 - Do not describe a report as approved or verified unless `evaluation.status` is actually `"approved"`; failed or unapproved attempts must remain clearly unapproved.
 - Keep the server bound to `127.0.0.1` and never expose environment values or API keys to browser code.

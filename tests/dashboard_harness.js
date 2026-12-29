@@ -509,7 +509,8 @@ async function main() {
       ["e5", "file:///C:/secret.txt"],
       ["e6", "//protocol-relative.example/x"],
       ["e7", "relative/path"],
-      ["e8", " https://spaced.example/ok "]
+      ["e8", " https://spaced.example/ok "],
+      ["e9", "https://user:pass@example.com/secret"]
     ];
     payload.report.key_points = [
       { text: "Supported by the first item.", evidence_ids: ["e1"] }
@@ -532,6 +533,7 @@ async function main() {
 
   if (scenario === "unsafe_content") {
     const payload = baseApprovedPayload();
+    payload.topic = "<img src=x onerror=alert(3)> Untrusted topic";
     payload.report.title = "<img src=x onerror=alert(1)> Report title";
     payload.report.key_points = [
       {

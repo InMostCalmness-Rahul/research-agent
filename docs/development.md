@@ -16,12 +16,14 @@ Create a virtual environment only if `.venv` does not already exist:
 
 ```powershell
 python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 ```
 
-Install the current dependencies:
+Install the declared dependencies and check the environment:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m pip check
 ```
 
 On macOS/Linux, use `.venv/bin/python` instead of `.venv\Scripts\python.exe`.
@@ -42,7 +44,7 @@ Current direct dependencies in `requirements.txt`:
 - `groq==1.7.0`
 - `pytest`
 
-`httpx2==2.18.4` is declared and installed for FastAPI/Starlette's `TestClient`, which otherwise falls back to the deprecated `httpx` integration. `groq==1.7.0` is now declared in `requirements.txt` for the implemented `agents.py` module, per the compatibility analysis in `AGENTS.md`. It has **not** been installed into the existing `.venv` automatically during the implementation step; run the `pip install -r requirements.txt` command above to install it before making live Groq calls. Do not change the Python version or downgrade/upgrade existing packages as part of adding dependencies; stop if installation reveals a real incompatibility. Automated tests use fake Groq clients and do not need the `groq` package, a key, or network access.
+`httpx2==2.18.4` is declared for FastAPI/Starlette's `TestClient`, avoiding its deprecated `httpx` fallback. `groq==1.7.0` is declared for `agents.py` and is installed in the existing local `.venv` (verified during Step 6E). A new environment gets Groq from `requirements.txt`. The Groq SDK request timeout is 55 seconds with `max_retries=0`; pipeline orchestration owns the separate 60-second stage waits and at most two revisions after the initial report. Do not change the Python version or downgrade/upgrade existing packages as part of adding dependencies. Automated tests use fake Groq clients and do not need an API key or network access.
 
 For pages that need JavaScript rendering, Playwright also needs a browser binary:
 
@@ -60,9 +62,12 @@ Copy `.env.example` to `.env` for local development and replace placeholders wit
 
 ```powershell
 Copy-Item .env.example .env
+notepad .env
 ```
 
 `server.py` loads `.env` at import time using `os.environ.setdefault`, so already-set process environment variables take precedence. `.env` is ignored by Git.
+
+`.env.example` contains safe placeholders only. Supply your own `TAVILY_API_KEY` for Tavily-backed search and `GROQ_API_KEY` plus `GROQ_MODEL` for live summarization/evaluation. Do not copy real values into the example file or print them in logs.
 
 | Variable | Current use |
 | --- | --- |
@@ -88,7 +93,7 @@ Use another port if needed:
 .\.venv\Scripts\python.exe app.py --port 9000
 ```
 
-`app.py` binds Uvicorn to `127.0.0.1` only. `POST /research` calls `pipeline.run_pipeline()` and sends evidence text to Groq when evidence exists; configure `GROQ_API_KEY`, `GROQ_MODEL`, and install `groq==1.7.0` before making live model calls. Open `http://127.0.0.1:8787/` in a browser to use the implemented dashboard from `web/index.html`; it requires no build step or external assets. The dashboard sends the entered topic to `POST /research` and displays approved, failed, or no-evidence results without storing them in browser storage. `GET /` returns the documented HTTP 404 only if `web/index.html` is missing.
+`app.py` binds Uvicorn to `127.0.0.1` only. `POST /research` calls `pipeline.run_pipeline()` and sends evidence text to Groq when evidence exists; configure `GROQ_API_KEY` and `GROQ_MODEL` before making live model calls. Open `http://127.0.0.1:8787/` in a browser to use the implemented dashboard from `web/index.html`; it requires no build step or external assets. The dashboard sends the entered topic to `POST /research` and displays approved, failed, or no-evidence results without storing them in browser storage. `GET /` returns the documented HTTP 404 only if `web/index.html` is missing. This project is intended for local testing, not production deployment.
 
 The standalone Tiffin engine server remains available:
 
@@ -152,15 +157,19 @@ The dashboard behavior tests execute the inline script from `web/index.html` wit
 
 Current verified counts:
 
-- Complete suite: **600 passed**.
-- Collected tests: 600 total, consisting of 287 integrated Tiffin engine tests, 62 `research-agent` evidence-retrieval tests, 144 Groq-agent tests, 63 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests.
+- Complete suite: **629 passed**.
+- Collected tests: 629 total, consisting of 287 integrated Tiffin engine tests, 62 `research-agent` evidence-retrieval tests, 158 Groq-agent tests, 78 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests.
 - `tests/test_research.py`: 62 passed.
-- `tests/test_agents.py`: 144 passed.
-- `tests/test_pipeline.py`: 63 passed.
+- `tests/test_agents.py`: 158 passed.
+- `tests/test_pipeline.py`: 78 passed.
 - `tests/test_app.py`: 30 passed.
 - `tests/test_dashboard.py`: 14 passed.
 
 The complete suite runs without warnings. FastAPI/Starlette's `TestClient` uses the declared and installed `httpx2` package instead of the deprecated `httpx` fallback.
+
+### Live integration check (Step 6E)
+
+One live local check successfully exercised `GET /health`, `GET /` (dashboard), the invalid-request HTTP 400 contract, and exactly one `POST /research` request for “What is the Python Enhancement Proposal PEP 8?”. It returned an approved report, but retrieval produced only one 35-character evidence passage; the report made a correspondingly narrow claim. This verifies that one end-to-end request completed, not broad retrieval quality or production readiness. No further live Groq request was made during the final audit.
 
 ## Testing strategy
 
@@ -187,9 +196,9 @@ The complete suite runs without warnings. FastAPI/Starlette's `TestClient` uses 
 
 ### Pipeline tests (`tests/test_pipeline.py`)
 
-- Use fully mocked asynchronous research and synchronous summarize/evaluate stages; no real Tiffin calls, Groq clients, or network.
+- Use fully mocked asynchronous research and synchronous (or asynchronous) summarize/evaluate stages; no real Tiffin calls, Groq clients, or network.
 - An autouse fixture patches `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, and `agents.Groq` to raise if an accidental real call occurs.
-- Cover successful first-pass approval, no-evidence with zero model calls, one and two revisions then approval, exhausted revision budget (three attempts maximum), evaluator `needs_revision`/`failed`/malformed/error handling, recoverable programmatic validation and summarizer/evaluator errors with explicit feedback propagation, all-unsupported key points never approved, partial key-point rejection retaining valid points plus a limitation, zero valid key points producing a `null` sanitized report and terminal `failed` when final, sanitized error messages with no secret leakage, unknown report field stripping, exact response shape, call-time default resolution, and topic validation.
+- Cover successful first-pass approval, no-evidence with zero model calls, one and two revisions then approval, exhausted revision budget (three attempts maximum), evaluator `needs_revision`/`failed`/malformed/error handling, recoverable programmatic validation and summarizer/evaluator errors with explicit feedback propagation, all-unsupported key points never approved, partial key-point rejection retaining valid points plus a limitation, zero valid key points producing a `null` sanitized report and terminal `failed` when final, sanitized error messages with no secret leakage, unknown report field stripping, exact response shape, call-time default resolution, topic validation, non-blocking off-loop execution of sync stages, direct awaiting of async stages, stage wait timeouts, and `asyncio.CancelledError` propagation without waiting for blocked worker threads.
 
 ### FastAPI integration tests (`tests/test_app.py`)
 
@@ -209,6 +218,8 @@ The complete suite runs without warnings. FastAPI/Starlette's `TestClient` uses 
 - **New in `research-agent`:** in-process evidence retrieval and normalization (`research.py`), the Groq-backed summarization/evaluation module (`agents.py`), the validation/evaluation/revision pipeline (`pipeline.py`), the FastAPI HTTP integration (`app.py`), the plain HTML/CSS/JavaScript dashboard (`web/index.html`), their tests, and documentation.
 
 The original repositories are acknowledged as sources of inspiration and prior work, not prerequisites for developing or running `research-agent`. Repository links were verified from the original repositories' Git remotes. `research-agent` is an independent project and is not presented as an officially affiliated product of those repositories.
+
+Attribution is not a license grant. Check the redistribution terms of [agent-search-engine](https://github.com/InMostCalmness-Rahul/agent-search-engine) and [agent-pipeline](https://github.com/InMostCalmness-Rahul/agent-pipeline) before public distribution, and check applicable terms before uploading to private third-party hosting. No upstream license permission is asserted here.
 
 ## Code organization
 

@@ -49,35 +49,10 @@ def _non_empty_string(value: Any) -> str | None:
     return None
 
 
-def _date(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip():
-        return value
-    return None
-
-
 def _number(value: Any) -> int | float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
         return value
     return None
-
-
-def _warnings(value: Any) -> list[dict[str, str]]:
-    if not isinstance(value, list):
-        return []
-    out: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    for item in value:
-        if not isinstance(item, dict):
-            continue
-        code, detail = item.get("code"), item.get("detail")
-        if not isinstance(code, str) or not isinstance(detail, str):
-            continue
-        key = (code, detail)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({"code": code, "detail": detail})
-    return out
 
 
 def _merge_warnings(*groups: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -93,6 +68,19 @@ def _merge_warnings(*groups: list[dict[str, str]]) -> list[dict[str, str]]:
     return merged
 
 
+def _warnings(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    valid = [
+        {"code": item["code"], "detail": item["detail"]}
+        for item in value
+        if isinstance(item, dict)
+        and isinstance(item.get("code"), str)
+        and isinstance(item.get("detail"), str)
+    ]
+    return _merge_warnings(valid)
+
+
 def _page(result: Any) -> dict[str, Any] | None:
     """Keep only complete /find metadata; malformed pages are skipped."""
     if not isinstance(result, dict):
@@ -105,7 +93,7 @@ def _page(result: Any) -> dict[str, Any] | None:
     return {
         "url": url.strip(),
         "title": title,
-        "date": _date(result.get("date")),
+        "date": _non_empty_string(result.get("date")),
         "trust": trust,
     }
 
@@ -210,7 +198,7 @@ async def research(
             content = open_reply.get("content")
             if not isinstance(content, str) or not content.strip():
                 continue
-            opened_date = _date(open_reply.get("date"))
+            opened_date = _non_empty_string(open_reply.get("date"))
             evidence.append(
                 {
                     "id": f"e{len(evidence) + 1}",

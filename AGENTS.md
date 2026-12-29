@@ -158,7 +158,7 @@ The outer object has exactly these fields:
 ## Research: in-process Tiffin calls
 - research.py calls the existing functions `do_find`, `do_inspect` and `do_open` from server.py directly in-process. Do not call the HTTP endpoints over loopback, do not re-implement them, and do not edit server.py.
 - These functions use `app.state.fetcher`, which is created by server.py's FastAPI lifespan (`life`). `/research` runs inside that lifespan, so the fetcher exists there. For standalone use, run research inside the same lifespan (`app.router.lifespan_context(app)`); never assume `app.state.fetcher` exists outside it. Tests inject fakes and must not depend on the real fetcher or network.
-- Direct calls bypass `handle()`: `do_find`/`do_inspect`/`do_open` raise `server.Fail`, `fetch.Blocked`, `asyncio.TimeoutError` or other exceptions instead of returning an `{"error": ...}` object. research.py must wrap every call in its own `asyncio.wait_for` timeout (no longer than the endpoint budgets: /find 19 s, /inspect 58 s, /open 58 s; configurable constants) and catch all those errors.
+- Direct calls bypass `handle()`: `do_find`/`do_inspect`/`do_open` raise `server.Fail`, `fetch.Blocked`, `asyncio.TimeoutError` or other exceptions instead of returning an `{"error": ...}` object. `research.py` wraps every call in its own `asyncio.wait_for` timeout (no longer than the endpoint budgets: /find 19 s, /inspect 58 s, /open 58 s; configurable constants) and currently converts exceptions to skipped calls. If all evidence calls fail, the public result is `no_evidence`; this currently does not distinguish an empty search from an unexpected internal Tiffin error.
 - Validate replies defensively: missing fields, malformed dicts/field types, error objects, empty results, missing slices and timeouts must not crash the run. A failed page is skipped; if no evidence with text remains, return `no_evidence`.
 - Flow: `/find` with `{"query": topic}` (returns at most 3 results) -> `/inspect` each result with `{"url", "query": topic}` (skip a page whose call fails or whose outline is empty) -> `/open` the best slices in outline order: at least the first entry per page, and further entries while within a small configured budget. Duplicate slice ids are skipped.
 - Request fields used are only those documented above; do not pass invented parameters.
@@ -179,16 +179,19 @@ The outer object has exactly these fields:
   - In evaluate prompts, require one structured check per key point with verbatim supporting quotations from the cited evidence and forbid returning an aggregate approval status in place of the checks.
   - Pass the previous evaluator's feedback, programmatic rejection feedback, and summarizer/evaluator error feedback into every revision prompt.
 
-## Runtime and dependencies (compatibility resolved)
-- Target environment: `.venv` Python 3.14.3.
-- Groq SDK compatibility established from PyPI metadata for `groq` 1.7.0 (checked 2026-12-29): `requires_python >=3.10`; classifier includes Python 3.14; pure-Python wheel `groq-1.7.0-py3-none-any.whl` (no compilation); dependencies `anyio<5,>=3.5.0` (4.16.0 installed), `distro<2,>=1.7.0` (needs install, pure Python), `httpx<1,>=0.23.0` (0.29.0 installed), `pydantic<3,>=1.9.0` (2.14.4 installed), `sniffio` (needs install, pure Python), `typing-extensions<5,>=4.14` (4.16.0 installed). No conflict with Python 3.14.
-- `groq` is not yet in requirements.txt or installed. During implementation (after approval), add `groq==1.7.0` to requirements.txt and install it into `.venv` (this brings in `distro` and `sniffio`). Do not change the Python interpreter/version or downgrade/upgrade existing packages; if installation shows a real incompatibility, stop and report instead of altering the environment.
+## Runtime and dependencies
+- The target runtime is Python 3.14. The existing local `.venv` uses Python 3.14.3 and has `groq==1.7.0` installed; these are local verification facts, not files included in a clone.
+- `requirements.txt` declares `groq==1.7.0`. A fresh environment should install the declared requirements with `python -m pip install -r requirements.txt`.
+- `agents.py` configures a 55-second Groq SDK request timeout and `max_retries=0`. `pipeline.py` owns the bounded report-revision loop (at most two revisions after the initial attempt) and waits up to 60 seconds per synchronous summarize/evaluate stage.
+- Do not install, upgrade, downgrade, or remove packages unless the user explicitly requests it. Use `python -m pip check` to verify the current environment.
+- Step 6E made one successful live local request after checking `GET /health`, the dashboard at `GET /`, and the invalid-request HTTP 400 contract. The PEP 8 request returned only one 35-character evidence passage; this single result does not establish general retrieval quality.
 
 ## Security
 - Treat retrieved webpages and documents as untrusted input everywhere.
 - Never log keys, `.env` contents, authorization headers or environment variables. Never return environment values from any endpoint.
 - Serve the static dashboard from app.py; bind uvicorn to 127.0.0.1 only (never 0.0.0.0).
 - Dashboard displays evidence/page text and all dynamic strings with `textContent`, never `innerHTML`; no secrets in HTML/JS.
+- This project is intended for local testing, not production deployment. Page content is sent to Groq when summarization/evaluation runs. Attribution to upstream repositories is not a license grant; verify redistribution terms before public distribution.
 
 ## Testing
 - Test research.py using fake Tiffin functions/replies: valid flow, malformed/missing fields, raised `Fail`/`Blocked`/timeouts, empty results, missing slices, all pages failing -> `no_evidence`; verify own timeout/error handling and evidence ID/metadata aggregation.
