@@ -244,7 +244,7 @@ Open one slice from a page and return its content. It does **not** return `url`,
 
 **Status: implemented in `app.py`.**
 
-The route validates and trims `topic`, then calls `pipeline.run_pipeline()` and returns its documented response unchanged. The pipeline contract is specified in `AGENTS.md` and implemented by `pipeline.run_pipeline()` (using `research.py` and `agents.py`). Calling this endpoint with usable evidence sends retrieved evidence text to Groq.
+The route validates and trims `topic`, then calls `pipeline.run_pipeline()` and returns its documented response unchanged. The pipeline contract is specified in `AGENTS.md` and implemented by `pipeline.run_pipeline()` (using `research.py` and `agents.py`). Calling this endpoint with usable evidence sends retrieved evidence text to OpenRouter.
 
 ### Request
 
@@ -321,7 +321,7 @@ If an unexpected pipeline exception escapes, the route returns **HTTP 500** with
 | --- | --- |
 | `approved` | `report` is non-null and `evaluation.status == "approved"`. Every key point was checked and supported. |
 | `failed` | No approved evaluation was obtained within budget. `evaluation.status == "failed"`; `report` is the final sanitized report or `null` if the final attempt produced no valid report. Never label such a report verified or approved. |
-| `no_evidence` | No usable evidence was retrieved; no Groq call is permitted. `report` is `null`, `evidence` is `[]`, and `evaluation` is `null`. |
+| `no_evidence` | No usable evidence was retrieved; no OpenRouter call is permitted. `report` is `null`, `evidence` is `[]`, and `evaluation` is `null`. |
 
 `evaluation.revisions` is the number of revisions actually performed after the initial report, from `0` to `2`.
 
@@ -384,7 +384,7 @@ If an unexpected pipeline exception escapes, the route returns **HTTP 500** with
 - At most two revisions after the initial report (three summarization attempts and three evaluation calls maximum).
 - Evaluator feedback, programmatic validation feedback, and summarizer/evaluator error feedback must be supplied to every subsequent revision.
 - Evaluator status `needs_revision` is intermediate only and is never returned as the final `/research` status.
-- If evidence is empty, no Groq call is made and the response is `no_evidence`.
+- If evidence is empty, no OpenRouter call is made and the response is `no_evidence`.
 
 ## Endpoint: `GET /health`
 
@@ -398,7 +398,7 @@ Returns HTTP 200 with:
 }
 ```
 
-This reports only that the local application process is running. It does not expose environment variables, API keys, or exception details, and it does not claim that Groq, Tavily, or search targets are healthy.
+This reports only that the local application process is running. It does not expose environment variables, API keys, or exception details, and it does not claim that OpenRouter, Tavily, or search targets are healthy.
 
 ## Static page: `GET /`
 
@@ -415,7 +415,7 @@ Returns HTTP 200 with the implemented dashboard from `web/index.html` (`text/htm
 }
 ```
 
-The dashboard is a plain HTML/CSS/JavaScript page with no build step or external assets. It calls `POST /research` with `{"topic": "..."}` and renders `approved`, `failed`, and `no_evidence` responses. It treats all API content as untrusted text, renders dynamic content using DOM nodes/`textContent`, and links evidence URLs only when they are valid `http:`/`https:` URLs. It does not store results or credentials in browser storage and exposes no API keys or environment values. `GET /` itself makes no Groq or Tiffin call.
+The dashboard is a plain HTML/CSS/JavaScript page with no build step or external assets. It calls `POST /research` with `{"topic": "..."}` and renders `approved`, `failed`, and `no_evidence` responses. It treats all API content as untrusted text, renders dynamic content using DOM nodes/`textContent`, and links evidence URLs only when they are valid `http:`/`https:` URLs. It does not store results or credentials in browser storage and exposes no API keys or environment values. `GET /` itself makes no OpenRouter or Tiffin call.
 
 ## Related documents
 

@@ -9,5 +9,4 @@ tokenizers<0.23
 pdfplumber
 playwright
 python-dateutil
-groq==1.7.0
 pytest

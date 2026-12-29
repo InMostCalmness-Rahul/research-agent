@@ -113,14 +113,14 @@ def no_real_network_or_pipeline(monkeypatch):
     async def blocked_pipeline(topic):
         raise AssertionError("test attempted to run the real pipeline")
 
-    def blocked_groq(*args, **kwargs):
-        raise AssertionError("test attempted to create a real Groq client")
+    def blocked_openrouter(*args, **kwargs):
+        raise AssertionError("test attempted to create a real OpenRouter HTTP client")
 
     monkeypatch.setattr(fetch.Fetcher, "get", blocked_get)
     monkeypatch.setattr(server, "do_find", blocked_tiffin)
     monkeypatch.setattr(server, "do_inspect", blocked_tiffin)
     monkeypatch.setattr(server, "do_open", blocked_tiffin)
-    monkeypatch.setattr(agents, "Groq", blocked_groq)
+    monkeypatch.setattr(agents, "http_client_factory", blocked_openrouter)
     monkeypatch.setattr(pipeline, "run_pipeline", blocked_pipeline)
 
 
@@ -139,17 +139,17 @@ def test_app_reuses_tiffin_app_and_adds_routes_without_duplicates():
 
 
 def test_health_reports_only_process_status_and_hides_environment(client, monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "secret-groq-key-value")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-openai-key-value")
     monkeypatch.setenv("TAVILY_API_KEY", "secret-tavily-key-value")
 
     response = client.get("/health")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
-    assert "secret-groq-key-value" not in response.text
+    assert "secret-openai-key-value" not in response.text
     assert "secret-tavily-key-value" not in response.text
-    assert "GROQ_API_KEY" not in response.text
-    assert "groq" not in response.text.lower()
+    assert "OPENROUTER_API_KEY" not in response.text
+    assert "openai" not in response.text.lower()
 
 
 @pytest.mark.parametrize(
@@ -243,11 +243,11 @@ def test_research_rejects_malformed_or_non_object_json_with_exact_400_envelope(
 
 
 def test_research_unexpected_pipeline_exception_is_sanitized(client, monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "super-secret-api-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "super-secret-api-key")
 
     async def exploding_pipeline(topic):
         raise RuntimeError(
-            "GROQ_API_KEY=super-secret-api-key unexpected failure in pipeline"
+            "OPENROUTER_API_KEY=super-secret-api-key unexpected failure in pipeline"
         )
 
     monkeypatch.setattr(web_app.pipeline, "run_pipeline", exploding_pipeline)
@@ -283,7 +283,7 @@ def test_dashboard_serves_configured_html_file(client, monkeypatch, tmp_path):
 
 
 def test_dashboard_serves_bundled_research_index(client, monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "secret-dashboard-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-dashboard-key")
     monkeypatch.setenv("TAVILY_API_KEY", "secret-dashboard-tavily-key")
 
     response = client.get("/")
@@ -301,7 +301,7 @@ def test_dashboard_serves_bundled_research_index(client, monkeypatch):
     assert b'id="dashboard-script"' in response.content
     assert "secret-dashboard-key" not in response.text
     assert "secret-dashboard-tavily-key" not in response.text
-    assert "GROQ_API_KEY" not in response.text
+    assert "OPENROUTER_API_KEY" not in response.text
 
 
 def test_dashboard_missing_file_returns_safe_404(client, monkeypatch, tmp_path):

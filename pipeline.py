@@ -10,12 +10,12 @@ after the initial report.
 ``{"status": "approved" | "failed" | "no_evidence", "topic": str,
 "report": dict | None, "evidence": list[dict], "evaluation": dict | None}``.
 
-Evidence is passed to Groq when summarization or evaluation is called.  The
-no-evidence path never calls a model.  All retrieved content remains untrusted
-data; programmatic validation in this module is authoritative.
+Evidence is passed to OpenRouter when summarization or evaluation is called.
+The no-evidence path never calls a model.  All retrieved content remains
+untrusted data; programmatic validation in this module is authoritative.
 
 Synchronous ``summarize`` and ``evaluate`` callables (including the default
-Groq-backed functions in ``agents.py``) are executed in worker threads via
+OpenRouter-backed functions in ``agents.py``) are executed in worker threads via
 ``asyncio.to_thread()`` so they do not block the FastAPI event loop.  Timing
 out or cancelling ``run_pipeline()`` stops awaiting on the event loop; it
 cannot forcibly terminate an already-running synchronous worker thread.
@@ -93,11 +93,16 @@ def _safe_agent_error_feedback(stage: str, exc: agents.AgentError) -> str:
     code = getattr(exc, "code", None)
     code_text = code if isinstance(code, str) and code.strip() else "agent_error"
     safe_messages = {
-        "configuration_error": "Groq configuration is missing or invalid.",
+        "configuration_error": "OpenRouter configuration is missing or invalid.",
+        "authentication_error": "OpenRouter authentication failed. Check OPENROUTER_API_KEY.",
+        "permission_error": "OpenRouter denied access or permissions.",
+        "payment_required": "OpenRouter reported insufficient credits or payment required.",
+        "model_unavailable": "The configured OpenRouter model or provider is unavailable.",
+        "context_length": "The OpenRouter request exceeded the model context limit.",
         "invalid_input": "The request input was rejected.",
-        "api_error": "The Groq API request failed.",
-        "rate_limit": "The Groq API rate limit was exceeded.",
-        "timeout": "The Groq API request timed out.",
+        "api_error": "The OpenRouter API request failed.",
+        "rate_limit": "The OpenRouter API rate limit was exceeded.",
+        "timeout": "The OpenRouter API request timed out.",
         "invalid_response": "The model response was malformed or invalid.",
         "invalid_report": "The model report failed validation.",
     }

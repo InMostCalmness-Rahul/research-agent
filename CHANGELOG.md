@@ -4,6 +4,16 @@ No release versions or dates have been assigned. Entries are grouped by complete
 
 ## Unreleased
 
+### OpenRouter migration via direct httpx client
+
+- Diagnosed why the attempted OpenAI-SDK OpenRouter migration still displayed `Summarizer error (configuration_error): Groq configuration is missing or invalid.`:
+  1. `openai==1.58.1` failed to import in `.venv` because Windows Application Control blocked its required native dependency `jiter==0.21.0` (`jiter.cp314-win_amd64.pyd`); `agents.py` silently caught `ImportError` and set `OpenAI = None`, raising `AgentConfigurationError`.
+  2. `pipeline.py`'s `safe_messages` still mapped `configuration_error` (in commit `f711e7b`) and `api_error` / `rate_limit` / `timeout` (even after the partial edit) to Groq wording, and `web/index.html` / active docs still referenced Groq.
+- Replaced the OpenAI SDK client in `agents.py` with direct HTTPS requests via the existing `httpx` dependency (`https://openrouter.ai/api/v1/chat/completions`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` defaulting to `openrouter/free`, `REQUEST_TIMEOUT = 55.0`, `HTTPTransport(retries=0)`, `follow_redirects=False`, `.env` loaded once at import with `os.environ.setdefault`). Removed `openai==1.58.1` from `requirements.txt`. No packages were installed or uninstalled.
+- Implemented distinct error classes and codes (`authentication_error` 401, `payment_required` 402, `permission_error` 403, `model_unavailable` 404/503, `context_length` 413/context 400, `rate_limit` 429, `timeout` 408/504/network timeout, `api_error`, `invalid_response`) and handled OpenRouter HTTP 200 payloads containing an `error` object without exposing raw provider error text, API keys, or evidence.
+- Updated `pipeline.py` error messages and docstrings, `app.py` docstring, `web/index.html` privacy notice, active docs (`README.md`, `AGENTS.md`, `docs/api.md`, `docs/architecture.md`, `docs/development.md`, `docs/security-and-privacy.md`), and tests. Preserved historical Groq entries below.
+- Updated `tests/test_agents.py`, `tests/test_pipeline.py`, `tests/test_app.py`, and `tests/test_dashboard.py` to exercise real `httpx.Client` with `httpx.MockTransport` (no fake SDK hiding import failures) and assert OpenRouter error messages and privacy disclosure.
+
 ### Local-use and private-repository preparation (Step 6F, 2026-12-30)
 
 - Expanded `.gitignore` for real environment files, virtual environments, Python/test caches, logs, local databases, temporary/build artifacts, IDE files, and operating-system files while keeping `.env.example` trackable.

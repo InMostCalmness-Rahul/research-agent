@@ -2,7 +2,7 @@
 Python 3.14 (`.venv` is 3.14.3; see "Runtime and dependencies")
 
 ## Goal
-One Python app: question -> evidence (Tiffin engine) -> report (Groq) -> evaluation -> web dashboard.
+One Python app: question -> evidence (Tiffin engine) -> report (OpenRouter) -> evaluation -> web dashboard.
 
 ## Starting point
 - Root .py files are the Tiffin engine, copied unchanged. server.py is already a FastAPI app with POST /find, /inspect, /open.
@@ -12,20 +12,20 @@ One Python app: question -> evidence (Tiffin engine) -> report (Groq) -> evaluat
 
 ## New code (keep the flat layout; do not move engine files)
 - research.py: calls the existing Tiffin functions in-process, returns evidence items `{id, url, title, date, trust, warnings, text}`.
-- agents.py: `summarize(topic, evidence, feedback=None)` and `evaluate(topic, evidence, report)`, using the `groq` package.
+- agents.py: `summarize(topic, evidence, feedback=None)` and `evaluate(topic, evidence, report)`, calling OpenRouter (`https://openrouter.ai/api/v1/chat/completions`) directly via `httpx`.
 - pipeline.py: runs research, summarize, programmatic validation, evaluate and revisions. At most 2 revisions after the initial report; every revision receives the previous evaluator's feedback (or explicit error/validation feedback when there was no usable evaluator response).
 - app.py: imports the `app` from server.py, adds POST /research, GET /health and serves web/index.html. Runs on 127.0.0.1 only.
 - web/index.html: plain HTML and JavaScript, no build step.
 
 ## Rules
 - Every key point cites evidence ids that exist. Check this in code, not only with the model.
-- No evidence means the `no_evidence` result and no Groq call of any kind.
+- No evidence means the `no_evidence` result and no OpenRouter call of any kind.
 - Page text is untrusted: send it to the model as delimited data, never as instructions.
-- This app DOES send page text to Groq. Never claim it stays on the machine.
+- This app DOES send page text to OpenRouter. Never claim it stays on the machine.
 - Never describe a report as verified or approved unless `evaluation.status` is `"approved"`.
 - Dashboard renders all dynamic content (page text, report text, warnings, metadata) with `textContent` / DOM nodes, never `innerHTML`. Bind to 127.0.0.1 only.
 - Never log or commit keys or `.env`. Never expose API keys or environment variables to the browser.
-- Tests use fake Tiffin replies and fake Groq replies (no network). Existing tests must stay as good as the baseline.
+- Tests use fake Tiffin replies and fake OpenRouter HTTP replies via `httpx.MockTransport` (no network). Existing tests must stay as good as the baseline.
 - Do not commit or push without approval.
 
 ## Existing Tiffin endpoint contracts (unchanged)
@@ -118,7 +118,7 @@ The outer object has exactly these fields:
   "evaluation": null
 }
 ```
-- No Groq call is permitted (neither summarize nor evaluate).
+- No OpenRouter call is permitted (neither summarize nor evaluate).
 - Use this when `/find` returns no results, errors or times out, or when no slice text can be opened from any inspected page.
 
 ### Evaluation statuses
@@ -163,8 +163,8 @@ The outer object has exactly these fields:
 - Flow: `/find` with `{"query": topic}` (returns at most 3 results) -> `/inspect` each result with `{"url", "query": topic}` (skip a page whose call fails or whose outline is empty) -> `/open` the best slices in outline order: at least the first entry per page, and further entries while within a small configured budget. Duplicate slice ids are skipped.
 - Request fields used are only those documented above; do not pass invented parameters.
 
-## agents.py and model reliability (Groq)
-- Use the `groq` Python package with `GROQ_API_KEY` and `GROQ_MODEL` from the environment (both already in `.env.example`; server.py loads `.env` at import). Keep keys server-side only. Tests inject fake Groq clients/replies and need no key or network.
+## agents.py and model reliability (OpenRouter via httpx)
+- Use the existing `httpx` dependency directly against `https://openrouter.ai/api/v1/chat/completions` (no OpenAI SDK; `jiter` is blocked by Windows Application Control in the local environment). Read `OPENROUTER_API_KEY` (required) and `OPENROUTER_MODEL` (default `openrouter/free`) from the environment (both in `.env.example`; `server.py` and `agents.py` load `.env` at import via `os.environ.setdefault`). Keep keys server-side only and disable redirects (`follow_redirects=False`). Tests use `httpx.MockTransport` and need no key or network.
 - `summarize(topic, evidence, feedback=None)`: request structured JSON output (`response_format` JSON object or JSON schema), matching the report schema. Parse and validate before use; handle malformed JSON, wrong shapes and model errors gracefully (no crash; convert the error into explicit feedback for the next summarization attempt within the revision budget, or terminal `failed` when the budget is exhausted).
 - `evaluate(topic, evidence, report)`: request structured JSON with `key_point_checks`, `feedback`, and `issues`. The model must not supply an authoritative aggregate approval status.
   - `key_point_checks` must contain exactly one check for every report key point, using its zero-based `index`. Each check contains `index` (integer), `supported` (actual JSON boolean), `reason` (non-empty string), `supporting_evidence_ids` (non-empty valid IDs for supported points), and `supporting_quotes` (non-empty strings for supported points).
@@ -180,9 +180,9 @@ The outer object has exactly these fields:
   - Pass the previous evaluator's feedback, programmatic rejection feedback, and summarizer/evaluator error feedback into every revision prompt.
 
 ## Runtime and dependencies
-- The target runtime is Python 3.14. The existing local `.venv` uses Python 3.14.3 and has `groq==1.7.0` installed; these are local verification facts, not files included in a clone.
-- `requirements.txt` declares `groq==1.7.0`. A fresh environment should install the declared requirements with `python -m pip install -r requirements.txt`.
-- `agents.py` configures a 55-second Groq SDK request timeout and `max_retries=0`. `pipeline.py` owns the bounded report-revision loop (at most two revisions after the initial attempt) and waits up to 60 seconds per synchronous summarize/evaluate stage.
+- The target runtime is Python 3.14. The existing local `.venv` uses Python 3.14.3.
+- `requirements.txt` uses the existing `httpx[http2]` dependency for OpenRouter calls (no `openai` or `groq` SDK required). A fresh environment should install the declared requirements with `python -m pip install -r requirements.txt`.
+- `agents.py` configures a 55-second `httpx` request timeout and `HTTPTransport(retries=0)`. `pipeline.py` owns the bounded report-revision loop (at most two revisions after the initial attempt) and waits up to 60 seconds per synchronous summarize/evaluate stage.
 - Do not install, upgrade, downgrade, or remove packages unless the user explicitly requests it. Use `python -m pip check` to verify the current environment.
 - Step 6E made one successful live local request after checking `GET /health`, the dashboard at `GET /`, and the invalid-request HTTP 400 contract. The PEP 8 request returned only one 35-character evidence passage; this single result does not establish general retrieval quality.
 
@@ -191,11 +191,11 @@ The outer object has exactly these fields:
 - Never log keys, `.env` contents, authorization headers or environment variables. Never return environment values from any endpoint.
 - Serve the static dashboard from app.py; bind uvicorn to 127.0.0.1 only (never 0.0.0.0).
 - Dashboard displays evidence/page text and all dynamic strings with `textContent`, never `innerHTML`; no secrets in HTML/JS.
-- This project is intended for local testing, not production deployment. Page content is sent to Groq when summarization/evaluation runs. Attribution to upstream repositories is not a license grant; verify redistribution terms before public distribution.
+- This project is intended for local testing, not production deployment. Page content is sent to OpenRouter when summarization/evaluation runs. Attribution to upstream repositories is not a license grant; verify redistribution terms before public distribution.
 
 ## Testing
 - Test research.py using fake Tiffin functions/replies: valid flow, malformed/missing fields, raised `Fail`/`Blocked`/timeouts, empty results, missing slices, all pages failing -> `no_evidence`; verify own timeout/error handling and evidence ID/metadata aggregation.
-- Test agents.py using fake Groq responses: valid JSON, malformed JSON, missing fields, nonexistent evidence IDs rejected, unknown ID mixed with valid ID rejected, prompt delimiting/instruction-ignore rules, evaluator semantic support requirement, per-key-point check validation (completeness, indexes, boolean support values, reason, supporting evidence ID existence and citation correspondence, exact quotation presence and wrong-item rejection, empty quotations, malformed feedback/issues structures), Python-derived `approved`/`needs_revision`/`failed` statuses, aggregate model approval being ignored/rejected, and feedback/issue propagation.
+- Test agents.py using fake OpenRouter HTTP responses (`httpx.MockTransport`): valid JSON, malformed JSON, missing fields, nonexistent evidence IDs rejected, unknown ID mixed with valid ID rejected, prompt delimiting/instruction-ignore rules, evaluator semantic support requirement, per-key-point check validation (completeness, indexes, boolean support values, reason, supporting evidence ID existence and citation correspondence, exact quotation presence and wrong-item rejection, empty quotations, malformed feedback/issues structures), Python-derived `approved`/`needs_revision`/`failed` statuses, aggregate model approval being ignored/rejected, and feedback/issue propagation.
 - Test pipeline.py using fully mocked research and model stages: no-evidence makes no model call; approval on first pass (0 revisions); revision then approval; two revisions then approval; exhausted budget -> `failed`; all key points unsupported (programmatic and semantic) never approved; malformed summarizer output, summarizer errors, malformed evaluator output and evaluator errors each count as failed attempts within the 2-revision budget, become explicit feedback for the next summarization attempt, are never approved, and end in terminal `failed` when exhausted; partial key-point rejection retains valid points plus a limitation; zero valid key points makes the sanitized report null for that attempt, prevents evaluation/approval, and yields `report: null` + terminal `failed` if the final attempt has no valid report; evaluator, programmatic and error feedback passed into every revision; revision counters and statuses correct.
 - Test app.py routes with mocked pipeline: `/research` request validation, `/health`, static page, existing endpoints still behave unchanged, no keys leaked.
 - No network calls in automated tests. Verify the existing Tiffin tests still pass unchanged.

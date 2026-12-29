@@ -173,7 +173,7 @@ def run_pipeline(
 
 @pytest.fixture(autouse=True)
 def no_network_or_real_services(monkeypatch):
-    """Fail loudly if a test accidentally reaches Tiffin or a real Groq client."""
+    """Fail loudly if a test accidentally reaches Tiffin or a real OpenRouter client."""
 
     async def blocked_get(self, *args, **kwargs):
         raise AssertionError("test attempted a real fetch")
@@ -181,14 +181,14 @@ def no_network_or_real_services(monkeypatch):
     async def blocked_call(body):
         raise AssertionError("test attempted a real Tiffin call")
 
-    def blocked_groq(*args, **kwargs):
-        raise AssertionError("test attempted to create a real Groq client")
+    def blocked_openrouter(*args, **kwargs):
+        raise AssertionError("test attempted to create a real OpenRouter HTTP client")
 
     monkeypatch.setattr(fetch.Fetcher, "get", blocked_get)
     monkeypatch.setattr(server, "do_find", blocked_call)
     monkeypatch.setattr(server, "do_inspect", blocked_call)
     monkeypatch.setattr(server, "do_open", blocked_call)
-    monkeypatch.setattr(agents, "Groq", blocked_groq)
+    monkeypatch.setattr(agents, "http_client_factory", blocked_openrouter)
 
 
 def test_successful_initial_approval_has_exact_response_shape():
@@ -497,7 +497,7 @@ def test_partial_rejection_feedback_is_included_with_evaluator_revision_feedback
         agents.AgentTimeoutError("secret-key-value"),
         agents.AgentResponseError("secret-key-value"),
         agents.AgentConfigurationError("secret-key-value"),
-        RuntimeError("GROQ_API_KEY=secret-key-value"),
+        RuntimeError("OPENROUTER_API_KEY=secret-key-value"),
     ],
 )
 def test_revision_after_recoverable_summarizer_error_sanitized(
@@ -528,7 +528,7 @@ def test_revision_after_recoverable_summarizer_error_sanitized(
         agents.AgentTimeoutError("secret-eval-detail"),
         agents.AgentResponseError("secret-eval-detail"),
         agents.AgentConfigurationError("secret-eval-detail"),
-        RuntimeError("GROQ_API_KEY=secret-eval-detail"),
+        RuntimeError("OPENROUTER_API_KEY=secret-eval-detail"),
     ],
 )
 def test_revision_after_recoverable_evaluator_error_sanitized(
@@ -765,7 +765,7 @@ def test_final_attempt_without_valid_report_returns_null_even_after_earlier_vali
 def test_all_summarizer_errors_exhaust_budget_and_return_null_report():
     response, _, summarize_fake, evaluate_fake = run_pipeline(
         summarize_replies=[
-            RuntimeError("GROQ_API_KEY=secret-one"),
+            RuntimeError("OPENROUTER_API_KEY=secret-one"),
             agents.AgentTimeoutError("secret-two"),
             agents.AgentAPIError("secret-three"),
         ],
@@ -1250,7 +1250,7 @@ def test_worker_thread_exception_is_sanitized_without_leaking_details():
 
     def failing_summarize(topic, evidence, feedback=None):
         worker_threads.append(threading.get_ident())
-        raise agents.AgentAPIError("GROQ_API_KEY=secret-worker-value")
+        raise agents.AgentAPIError("OPENROUTER_API_KEY=secret-worker-value")
 
     async def run():
         loop_thread_box.append(threading.get_ident())
@@ -1311,41 +1311,38 @@ def test_duplicate_evidence_ids_in_report_rejected_and_revised(evidence_ids):
     assert "e1" not in summarize_fake.calls[1]["feedback"]
 
 
-def _install_fake_groq_responses(monkeypatch, payloads, *, seen_payloads=None):
+def _install_fake_openrouter_responses(monkeypatch, payloads, *, seen_payloads=None):
     import json
-    import types
+    import httpx
 
     pending = list(payloads)
 
-    class FakeCompletions:
-        def create(self, **kwargs):
-            if seen_payloads is not None:
-                seen_payloads.append(json.loads(kwargs["messages"][1]["content"]))
-            content = json.dumps(pending.pop(0))
-            return types.SimpleNamespace(
-                choices=[
-                    types.SimpleNamespace(
-                        message=types.SimpleNamespace(content=content)
-                    )
-                ]
-            )
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if seen_payloads is not None:
+            seen_payloads.append(json.loads(body["messages"][1]["content"]))
+        content = json.dumps(pending.pop(0))
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
 
-    class FakeGroqClient:
-        def __init__(self, *, api_key, timeout=None, max_retries=None):
-            self.timeout = timeout
-            self.max_retries = max_retries
-            self.chat = types.SimpleNamespace(completions=FakeCompletions())
+    def factory():
+        return httpx.Client(
+            transport=httpx.MockTransport(handler),
+            timeout=agents.REQUEST_TIMEOUT,
+            follow_redirects=False,
+        )
 
-    monkeypatch.setenv("GROQ_API_KEY", "test-key")
-    monkeypatch.setenv("GROQ_MODEL", "test-model")
-    monkeypatch.setattr(agents, "Groq", FakeGroqClient)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_MODEL", "test-model")
+    monkeypatch.setattr(agents, "http_client_factory", factory)
 
 
 def test_real_agents_summarize_partial_sanitization_reaches_evaluation(monkeypatch):
     raw = two_point_report()
     raw["key_points"][1]["evidence_ids"] = ["e2", "e99"]
     raw["key_points"][1]["text"] = "A review found fewer trials everywhere."
-    _install_fake_groq_responses(monkeypatch, [raw])
+    _install_fake_openrouter_responses(monkeypatch, [raw])
 
     evaluate_fake = FakeEvaluate([approved("Retained point is supported.")])
     response = asyncio.run(
@@ -1371,7 +1368,7 @@ def test_real_agents_summarize_partial_sanitization_combines_feedback_on_revisio
     raw["key_points"][1]["evidence_ids"] = ["e2", "e99"]
     fixed = two_point_report()
     seen_payloads = []
-    _install_fake_groq_responses(
+    _install_fake_openrouter_responses(
         monkeypatch, [raw, fixed], seen_payloads=seen_payloads
     )
 
@@ -1418,3 +1415,31 @@ def test_tampered_sanitized_report_on_validation_error_is_rejected():
     assert len(summarize_fake.calls) == 2
     assert len(evaluate_fake.calls) == 1
     assert evaluate_fake.calls[0]["report"] == fixed
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_fragment"),
+    [
+        (agents.AgentAuthenticationError("secret"), "OpenRouter authentication failed"),
+        (agents.AgentPaymentRequiredError("secret"), "insufficient credits"),
+        (agents.AgentPermissionError("secret"), "denied access"),
+        (agents.AgentModelUnavailableError("secret"), "unavailable"),
+        (agents.AgentContextLengthError("secret"), "context limit"),
+        (agents.AgentRateLimitError("secret"), "OpenRouter API rate limit"),
+        (agents.AgentTimeoutError("secret"), "OpenRouter API request timed out"),
+        (agents.AgentAPIError("secret"), "OpenRouter API request failed"),
+    ],
+)
+def test_pipeline_error_feedback_uses_openrouter_messages_never_groq(
+    error, expected_fragment
+):
+    response, _, _, _ = run_pipeline(
+        summarize_replies=[error, error, error],
+        evaluate_replies=[],
+    )
+
+    feedback = response["evaluation"]["feedback"]
+    assert response["status"] == "failed"
+    assert expected_fragment in feedback
+    assert "groq" not in feedback.lower()
+    assert "secret" not in feedback

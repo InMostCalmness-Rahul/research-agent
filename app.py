@@ -7,7 +7,7 @@ dashboard serving from ``web/index.html``.  The Tiffin lifespan is entered
 through a wrapper that guarantees cleanup even when startup/shutdown or the
 application context encounters an error.
 
-Calling ``POST /research`` sends evidence text to Groq through
+Calling ``POST /research`` sends evidence text to OpenRouter through
 ``pipeline.py`` / ``agents.py``.  Never expose API keys, environment values,
 or arbitrary exception details through HTTP responses.
 """

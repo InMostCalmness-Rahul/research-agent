@@ -41,10 +41,9 @@ Current direct dependencies in `requirements.txt`:
 - `pdfplumber`
 - `playwright`
 - `python-dateutil`
-- `groq==1.7.0`
 - `pytest`
 
-`httpx2==2.18.4` is declared for FastAPI/Starlette's `TestClient`, avoiding its deprecated `httpx` fallback. `groq==1.7.0` is declared for `agents.py` and is installed in the existing local `.venv` (verified during Step 6E). A new environment gets Groq from `requirements.txt`. The Groq SDK request timeout is 55 seconds with `max_retries=0`; pipeline orchestration owns the separate 60-second stage waits and at most two revisions after the initial report. Do not change the Python version or downgrade/upgrade existing packages as part of adding dependencies. Automated tests use fake Groq clients and do not need an API key or network access.
+`httpx2==2.18.4` is declared for FastAPI/Starlette's `TestClient`, avoiding its deprecated `httpx` fallback. `agents.py` uses the existing `httpx[http2]` dependency directly against OpenRouter's HTTPS endpoint (`https://openrouter.ai/api/v1/chat/completions`), avoiding the OpenAI SDK's native `jiter` DLL (which is blocked by Windows Application Control in the local environment). The `httpx` client request timeout is 55 seconds with `HTTPTransport(retries=0)` and `follow_redirects=False`; pipeline orchestration owns the separate 60-second stage waits and at most two revisions after the initial report. Automated tests use `httpx.MockTransport` and do not need an API key or network access.
 
 For pages that need JavaScript rendering, Playwright also needs a browser binary:
 
@@ -65,15 +64,15 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-`server.py` loads `.env` at import time using `os.environ.setdefault`, so already-set process environment variables take precedence. `.env` is ignored by Git.
+`server.py` and `agents.py` load `.env` at import time using `os.environ.setdefault`, so already-set process environment variables take precedence. `.env` is ignored by Git.
 
-`.env.example` contains safe placeholders only. Supply your own `TAVILY_API_KEY` for Tavily-backed search and `GROQ_API_KEY` plus `GROQ_MODEL` for live summarization/evaluation. Do not copy real values into the example file or print them in logs.
+`.env.example` contains safe placeholders only. Supply your own `TAVILY_API_KEY` for Tavily-backed search and `OPENROUTER_API_KEY` for live summarization/evaluation (`OPENROUTER_MODEL` defaults to `openrouter/free`). Do not copy real values into the example file or print them in logs.
 
 | Variable | Current use |
 | --- | --- |
 | `TAVILY_API_KEY` | Read by `find.py` for Tavily web search. If absent, Tavily requests return no results. |
-| `GROQ_API_KEY` | Read at call time by `agents.summarize()`/`agents.evaluate()`, which `pipeline.run_pipeline()` orchestrates. `POST /research` invokes the pipeline; `GET /health` and `/` do not. Tests use fake clients/stages. |
-| `GROQ_MODEL` | Read at call time by `agents.summarize()`/`agents.evaluate()`. Tests use fake clients. |
+| `OPENROUTER_API_KEY` | Read at call time by `agents.summarize()`/`agents.evaluate()`, which `pipeline.run_pipeline()` orchestrates. `POST /research` invokes the pipeline; `GET /health` and `/` do not. Tests use `httpx.MockTransport`. |
+| `OPENROUTER_MODEL` | Optional; defaults to `openrouter/free`. Read at call time by `agents.summarize()`/`agents.evaluate()`. |
 | `ALLOW_PRIVATE` | Read by `fetch.py`; `tests/conftest.py` sets it to `1` for local tests. It permits private/non-global IP addresses and must not be enabled for normal use. |
 | `DEBUG` | Checked by `server.py`; when enabled, unexpected handler exceptions are re-raised. |
 
@@ -93,7 +92,7 @@ Use another port if needed:
 .\.venv\Scripts\python.exe app.py --port 9000
 ```
 
-`app.py` binds Uvicorn to `127.0.0.1` only. `POST /research` calls `pipeline.run_pipeline()` and sends evidence text to Groq when evidence exists; configure `GROQ_API_KEY` and `GROQ_MODEL` before making live model calls. Open `http://127.0.0.1:8787/` in a browser to use the implemented dashboard from `web/index.html`; it requires no build step or external assets. The dashboard sends the entered topic to `POST /research` and displays approved, failed, or no-evidence results without storing them in browser storage. `GET /` returns the documented HTTP 404 only if `web/index.html` is missing. This project is intended for local testing, not production deployment.
+`app.py` binds Uvicorn to `127.0.0.1` only. `POST /research` calls `pipeline.run_pipeline()` and sends evidence text to OpenRouter when evidence exists; configure `OPENROUTER_API_KEY` (and optionally `OPENROUTER_MODEL`, default `openrouter/free`) before making live model calls. Open `http://127.0.0.1:8787/` in a browser to use the implemented dashboard from `web/index.html`; it requires no build step or external assets. The dashboard sends the entered topic to `POST /research` and displays approved, failed, or no-evidence results without storing them in browser storage. `GET /` returns the documented HTTP 404 only if `web/index.html` is missing. This project is intended for local testing, not production deployment.
 
 The standalone Tiffin engine server remains available:
 
@@ -123,7 +122,7 @@ Run only the evidence-retrieval tests:
 .\.venv\Scripts\python.exe -m pytest tests\test_research.py -q
 ```
 
-Run only the Groq-agent tests:
+Run only the OpenRouter-agent tests:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_agents.py -q
@@ -157,19 +156,19 @@ The dashboard behavior tests execute the inline script from `web/index.html` wit
 
 Current verified counts:
 
-- Complete suite: **629 passed**.
-- Collected tests: 629 total, consisting of 287 integrated Tiffin engine tests, 62 `research-agent` evidence-retrieval tests, 158 Groq-agent tests, 78 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests.
+- Complete suite: **662 passed**.
+- Collected tests: 662 total, consisting of 287 integrated Tiffin engine tests, 62 `research-agent` evidence-retrieval tests, 180 OpenRouter-agent tests, 89 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests.
 - `tests/test_research.py`: 62 passed.
-- `tests/test_agents.py`: 158 passed.
-- `tests/test_pipeline.py`: 78 passed.
+- `tests/test_agents.py`: 180 passed.
+- `tests/test_pipeline.py`: 89 passed.
 - `tests/test_app.py`: 30 passed.
 - `tests/test_dashboard.py`: 14 passed.
 
 The complete suite runs without warnings. FastAPI/Starlette's `TestClient` uses the declared and installed `httpx2` package instead of the deprecated `httpx` fallback.
 
-### Live integration check (Step 6E)
+### Live integration check status
 
-One live local check successfully exercised `GET /health`, `GET /` (dashboard), the invalid-request HTTP 400 contract, and exactly one `POST /research` request for “What is the Python Enhancement Proposal PEP 8?”. It returned an approved report, but retrieval produced only one 35-character evidence passage; the report made a correspondingly narrow claim. This verifies that one end-to-end request completed, not broad retrieval quality or production readiness. No further live Groq request was made during the final audit.
+A prior live check on the earlier Groq backend (Step 6E) completed one PEP 8 request with one 35-character passage. Live end-to-end verification against the direct-`httpx` OpenRouter backend awaits user execution.
 
 ## Testing strategy
 
@@ -187,23 +186,23 @@ One live local check successfully exercised `GET /health`, `GET /` (dashboard), 
 - Cover successful multi-page flow, documented request fields, date fallback and warning deduplication, malformed replies, raised `Fail`/`Blocked`/timeouts, missing/duplicate slices, page/outline ordering, deterministic IDs, lifespan usage, and timeout configuration.
 - Cover the corrected `/open` budget: every extra attempt counts even when the call fails or times out, while the first valid slice of each inspected page is still attempted.
 
-### Groq-agent tests (`tests/test_agents.py`)
+### OpenRouter-agent tests (`tests/test_agents.py`)
 
-- Use fake Groq clients/replies and a fake environment key/model; no real SDK client, API key, or network call.
-- An autouse fixture replaces the SDK factory with a guard that fails on accidental real client creation.
-- Cover summarizer valid reports, field stripping, missing/empty/invalid fields, empty key points, empty point text, missing/invalid/unknown/mixed evidence IDs, malformed JSON, unexpected SDK responses, feedback propagation, JSON-safe evidence serialization, input validation, missing API key/model configuration, missing package, and wrapped API/rate-limit/timeout errors without leaked secrets.
-- Cover evaluator per-key-point checks and Python-derived `approved`/`needs_revision`/`failed` statuses: valid supported checks, multiple key points/evidence items, unsupported points, mixed supported/unsupported points, missing/duplicate/out-of-range/invalid indexes, invalid booleans/reasons, unknown or uncited supporting IDs, absent/swapped/empty quotes, aggregate model approval without checks, malformed JSON or SDK responses, malformed top-level payloads, feedback/issue propagation, semantic-support prompt requirements, unknown and mixed citations rejected in code without a model call, actual evidence text inclusion, prompt-injection framing, and API/configuration errors never producing approval.
+- Use real `httpx.Client` backed by `httpx.MockTransport` and a fake environment key/model; no live HTTP call or real API key.
+- An autouse fixture replaces `agents.http_client_factory` with a guard that fails on accidental real client creation.
+- Cover summarizer valid reports, field stripping, missing/empty/invalid fields, empty key points, empty point text, missing/invalid/unknown/mixed evidence IDs, malformed HTTP/JSON responses, OpenRouter embedded HTTP-200 error objects, feedback propagation, JSON-safe evidence serialization, input validation, missing API key configuration, default `openrouter/free` model, client timeout/redirect/retry checks, and classified errors (401/402/403/404/408/413/429/500/502/503/504/context-length/timeout/connect) without leaked secrets.
+- Cover evaluator per-key-point checks and Python-derived `approved`/`needs_revision`/`failed` statuses: valid supported checks, multiple key points/evidence items, unsupported points, mixed supported/unsupported points, missing/duplicate/out-of-range/invalid indexes, invalid booleans/reasons, unknown or uncited supporting IDs, absent/swapped/empty quotes, aggregate model approval without checks, malformed JSON or HTTP responses, malformed top-level payloads, feedback/issue propagation, semantic-support prompt requirements, unknown and mixed citations rejected in code without a model call, actual evidence text inclusion, prompt-injection framing, and API/configuration errors never producing approval.
 
 ### Pipeline tests (`tests/test_pipeline.py`)
 
-- Use fully mocked asynchronous research and synchronous (or asynchronous) summarize/evaluate stages; no real Tiffin calls, Groq clients, or network.
-- An autouse fixture patches `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, and `agents.Groq` to raise if an accidental real call occurs.
-- Cover successful first-pass approval, no-evidence with zero model calls, one and two revisions then approval, exhausted revision budget (three attempts maximum), evaluator `needs_revision`/`failed`/malformed/error handling, recoverable programmatic validation and summarizer/evaluator errors with explicit feedback propagation, all-unsupported key points never approved, partial key-point rejection retaining valid points plus a limitation, zero valid key points producing a `null` sanitized report and terminal `failed` when final, sanitized error messages with no secret leakage, unknown report field stripping, exact response shape, call-time default resolution, topic validation, non-blocking off-loop execution of sync stages, direct awaiting of async stages, stage wait timeouts, and `asyncio.CancelledError` propagation without waiting for blocked worker threads.
+- Use fully mocked asynchronous research and synchronous (or asynchronous) summarize/evaluate stages; no real Tiffin calls, OpenRouter HTTP requests, or network.
+- An autouse fixture patches `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, and `agents.http_client_factory` to raise if an accidental real call occurs.
+- Cover successful first-pass approval, no-evidence with zero model calls, one and two revisions then approval, exhausted revision budget (three attempts maximum), evaluator `needs_revision`/`failed`/malformed/error handling, recoverable programmatic validation and summarizer/evaluator errors with explicit feedback propagation, all-unsupported key points never approved, partial key-point rejection retaining valid points plus a limitation, zero valid key points producing a `null` sanitized report and terminal `failed` when final, sanitized OpenRouter error messages with no secret leakage or stale Groq wording, unknown report field stripping, exact response shape, call-time default resolution, topic validation, non-blocking off-loop execution of sync stages, direct awaiting of async stages, stage wait timeouts, and `asyncio.CancelledError` propagation without waiting for blocked worker threads.
 
 ### FastAPI integration tests (`tests/test_app.py`)
 
-- Use FastAPI's `TestClient` with a fake Tiffin `Fetcher`/warm-up (entered through the wrapped lifespan) and mocked `pipeline.run_pipeline`; no real Tiffin, Groq, or network call occurs.
-- An autouse fixture guards `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, `agents.Groq`, and `pipeline.run_pipeline` against accidental real calls.
+- Use FastAPI's `TestClient` with a fake Tiffin `Fetcher`/warm-up (entered through the wrapped lifespan) and mocked `pipeline.run_pipeline`; no real Tiffin, OpenRouter, or network call occurs.
+- An autouse fixture guards `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, `agents.http_client_factory`, and `pipeline.run_pipeline` against accidental real calls.
 - Cover route reuse/no duplicates, `/health` response and environment secrecy, `/research` trimming and unchanged pipeline responses for approved/failed/no_evidence, exact HTTP 400 malformed/invalid-topic envelopes, sanitized HTTP 500 pipeline exceptions, `GET /` serving both a temporary HTML fixture via monkeypatched `WEB_INDEX` and the bundled `web/index.html` without leaking environment values, missing dashboard 404 with exact error envelope, unchanged `/find` delegation/error envelope, lifespan fetcher init/close, cleanup on body/startup/shutdown errors, and loopback-only binding in `main()`.
 
 ### Dashboard tests (`tests/test_dashboard.py`)
@@ -215,7 +214,7 @@ One live local check successfully exercised `GET /health`, `GET /` (dashboard), 
 
 - **Integrated unchanged from [`agent-search-engine`](https://github.com/InMostCalmness-Rahul/agent-search-engine):** the Tiffin engine files (`ask.py`, `extract.py`, `fetch.py`, `find.py`, `server.py`, `sources.py`) and their existing engine tests. Preserve them as-is.
 - **Independently rewritten in Python based on [`agent-pipeline`](https://github.com/InMostCalmness-Rahul/agent-pipeline):** report generation, evaluation, orchestration, and feedback-driven revision. The original Node.js project is a behavioural and design reference only, not a runtime dependency.
-- **New in `research-agent`:** in-process evidence retrieval and normalization (`research.py`), the Groq-backed summarization/evaluation module (`agents.py`), the validation/evaluation/revision pipeline (`pipeline.py`), the FastAPI HTTP integration (`app.py`), the plain HTML/CSS/JavaScript dashboard (`web/index.html`), their tests, and documentation.
+- **New in `research-agent`:** in-process evidence retrieval and normalization (`research.py`), the OpenRouter-backed summarization/evaluation module (`agents.py`), the validation/evaluation/revision pipeline (`pipeline.py`), the FastAPI HTTP integration (`app.py`), the plain HTML/CSS/JavaScript dashboard (`web/index.html`), their tests, and documentation.
 
 The original repositories are acknowledged as sources of inspiration and prior work, not prerequisites for developing or running `research-agent`. Repository links were verified from the original repositories' Git remotes. `research-agent` is an independent project and is not presented as an officially affiliated product of those repositories.
 
@@ -234,13 +233,13 @@ Keep the flat layout and do not move engine files.
 | `sources.py` | Integrated unchanged from `agent-search-engine` — do not modify | Primary-source lookup connectors. |
 | `ask.py` | Integrated unchanged from `agent-search-engine` — do not modify | Manual endpoint exercise script. |
 | `research.py` | New in `research-agent` | In-process evidence retrieval and normalization. |
-| `agents.py` | New in `research-agent` | Groq summarization and semantic evaluation with validation, prompt safeguards, and predictable errors, independently implementing behaviour inspired by `agent-pipeline`. |
+| `agents.py` | New in `research-agent` | OpenRouter summarization and semantic evaluation via `httpx`, with validation, prompt safeguards, and predictable errors, independently implementing behaviour inspired by `agent-pipeline`. |
 | `pipeline.py` | New in `research-agent` | Validation, sanitization, evaluation, revisions, and terminal response construction with injectable stages. |
 | `app.py` | New in `research-agent` | Reuses the Tiffin FastAPI app, wraps lifespan cleanup, adds `/research`, `/health`, and project-relative dashboard serving from `web/index.html` (404 only if missing), and runs on `127.0.0.1` only. |
 | `web/index.html` | New in `research-agent` | Self-contained plain HTML/CSS/JavaScript dashboard served at `GET /`: submits research topics, handles loading/errors/retries, renders approved/failed/no-evidence results with `textContent`/DOM nodes, validates HTTP(S) links, and uses no browser storage or external assets. |
 | `tests/test_engine.py` | Integrated Tiffin engine tests — preserve unchanged | Baseline Tiffin engine coverage. |
 | `tests/test_research.py` | New in `research-agent` | Dedicated fake-based evidence retrieval coverage. |
-| `tests/test_agents.py` | New in `research-agent` | Mocked Groq summarize/evaluate tests with no network or real API key. |
+| `tests/test_agents.py` | New in `research-agent` | Mocked OpenRouter summarize/evaluate tests (`httpx.MockTransport`) with no network or real API key. |
 | `tests/test_pipeline.py` | New in `research-agent` | Mocked research/summarize/evaluate pipeline tests with no network or real API key. |
 | `tests/test_app.py` | New in `research-agent` | Mocked FastAPI route/lifespan/dashboard-serving tests with no network or real API key. |
 | `tests/test_dashboard.py` | New in `research-agent` | Network-free dashboard behavior/security tests using Node.js's built-in `vm` and a fake DOM/fetch harness. |
@@ -288,3 +287,88 @@ When editing documentation:
 - [api.md](api.md)
 - [security-and-privacy.md](security-and-privacy.md)
 - [AGENTS.md](../AGENTS.md)
+
+
+## Local Application and Frontend Testing
+
+### Environment setup and dependency installation
+
+Follow the README "Run Locally" section. From the repository root:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pip check
+Copy-Item .env.example .env
+notepad .env
+```
+
+Set `TAVILY_API_KEY`, `OPENROUTER_API_KEY`, and optionally `OPENROUTER_MODEL` (defaults to `openrouter/free`) in `.env`. Keep `.env` private.
+
+### Starting and opening the dashboard
+
+```powershell
+.\.venv\Scripts\python.exe app.py
+```
+
+Open `http://127.0.0.1:8787/`. FastAPI serves `web/index.html` directly; no separate frontend server or build step exists.
+
+### Running a research query
+
+Use the dashboard form with:
+
+```text
+What is prompt injection, how does it work, and what are the main ways to defend against it?
+```
+
+Live `/research` requests perform external retrieval and OpenRouter calls. Free models (`openrouter/free`) have rate limits and intermittent availability; this app does not fall back to paid models automatically. Do not run live requests in automated CI without approved credentials.
+
+### Health and invalid-request checks
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8787/health
+```
+
+Invalid topic example:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/research -ContentType "application/json" -Body '{"topic":""}'
+```
+
+Expected: HTTP 400 with `{"error":{"code":"invalid_request","message":"'topic' must be a non-empty string."}}`.
+
+### Frontend acceptance checklist
+
+Automated coverage exists in `tests/test_app.py` and `tests/test_dashboard.py` (simulated DOM/Node.js `vm`, no real browser). Manual browser verification is still required for:
+
+- Dashboard loads successfully.
+- Research question can be submitted.
+- Loading indicator appears.
+- Duplicate submissions are prevented.
+- Successful reports render.
+- Evidence and citations display correctly.
+- Source URLs behave correctly.
+- Evaluation status and revision count display.
+- Limitations and warnings are visible.
+- Failed responses are handled.
+- No-evidence responses are handled.
+- Empty input is rejected.
+- Dashboard remains usable on narrow screens.
+
+### Shutting down
+
+Press `Ctrl+C` in the terminal running Uvicorn.
+
+## Troubleshooting
+
+- Port already in use: rerun with `--port 9000` or stop the process using port 8787.
+- Python or virtual environment not found: use `py -m venv .venv` and `.\.venv\Scripts\python.exe`.
+- Missing environment variables: create `.env` from `.env.example`; `TAVILY_API_KEY` absence makes Tavily return no results; missing `OPENROUTER_API_KEY` causes `POST /research` to fail with `configuration_error`. `OPENROUTER_MODEL` defaults to `openrouter/free`.
+- Invalid API keys (HTTP 401): reported as `authentication_error` with safe error feedback; exception details and keys are not exposed.
+- Insufficient credits (HTTP 402), permissions (HTTP 403), unavailable model/provider (HTTP 404/503), or context limits (HTTP 413/context 400): each maps to a distinct sanitized error code; no paid fallback is used.
+- OpenRouter rate limits (HTTP 429) or timeouts (HTTP 408/504 or 55 s timeout): pipeline returns a failed result with sanitized feedback; no report is approved after an error.
+- Search API failures or empty results: `/research` may return `no_evidence`; no OpenRouter call is made in that path.
+- Switching models: change `OPENROUTER_MODEL` in `.env` (for example to another OpenRouter model ID) and restart `app.py`.
+- Dashboard not loading: confirm `web/index.html` exists; otherwise `GET /` returns 404 `{"error":{"code":"not_found","message":"Dashboard not found."}}`.
+- Backend connection errors: confirm the app is running on `127.0.0.1:8787` and no proxy/firewall blocks localhost.

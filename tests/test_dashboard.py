@@ -427,7 +427,10 @@ def test_dashboard_script_uses_safe_dom_and_has_no_storage_or_external_assets():
         assert forbidden not in script
     assert "textContent" in script
     assert "createElement" in script
+    assert "OPENROUTER_API_KEY" not in html
     assert "GROQ_API_KEY" not in html
     assert "TAVILY_API_KEY" not in html
+    assert "OpenRouter" in html
+    assert "Groq" not in html
     assert not re.search(r'<script\b[^>]*\bsrc\s*=', html, re.IGNORECASE)
     assert not re.search(r'<link\b[^>]*\bhref\s*=\s*["\']https?://', html, re.IGNORECASE)

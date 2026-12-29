@@ -1,7 +1,9 @@
-"""Groq-backed summarization and evaluation for research-agent.
+"""OpenRouter-backed summarization and evaluation for research-agent.
 
-The public functions use the synchronous Groq Python SDK and read
-``GROQ_API_KEY`` and ``GROQ_MODEL`` from the environment at call time.  They do
+The public functions send direct HTTPS requests to OpenRouter's OpenAI-compatible
+chat completions endpoint using ``httpx`` (no OpenAI SDK or native ``jiter``
+dependency).  They read ``OPENROUTER_API_KEY`` and ``OPENROUTER_MODEL``
+(defaulting to ``openrouter/free``) from the environment at call time.  They do
 not retry, revise, or orchestrate; those responsibilities belong to
 ``pipeline.py``.
 
@@ -10,20 +12,32 @@ message structure but does not prevent semantic prompt injection. Prompt-level
 defenses reduce risk; code-level validation in this module and ``pipeline.py``
 remains authoritative.
 
-Calling these functions sends the supplied evidence text to Groq.
+Calling these functions sends the supplied evidence text to OpenRouter.
 """
 from __future__ import annotations
 
 import json
 import os
 import unicodedata
-from typing import Any, TypedDict
+from pathlib import Path
+from typing import Any, Callable, TypedDict
 
-try:  # Keep the module importable for tests when the optional dependency is absent.
-    from groq import Groq
-except ImportError:  # pragma: no cover - exercised implicitly without groq installed
-    Groq = None  # type: ignore[assignment]
+import httpx
 
+_ENV_PATH = Path(__file__).resolve().parent / ".env"
+if _ENV_PATH.is_file():
+    with _ENV_PATH.open(encoding="utf8") as _env_file:
+        for _raw_line in _env_file:
+            _line = _raw_line.strip()
+            if not _line or _line.startswith("#") or "=" not in _line:
+                continue
+            _key, _, _value = _line.partition("=")
+            _key = _key.strip()
+            if _key:
+                os.environ.setdefault(_key, _value.strip())
+
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_OPENROUTER_MODEL = "openrouter/free"
 REQUEST_TIMEOUT = 55.0
 MAX_FEEDBACK_ITEMS_PER_CHANNEL = 4
 MAX_FEEDBACK_ITEM_CHARS = 600
@@ -49,16 +63,23 @@ _FEEDBACK_CHANNELS = (
 
 __all__ = [
     "AgentAPIError",
+    "AgentAuthenticationError",
     "AgentConfigurationError",
+    "AgentContextLengthError",
     "AgentError",
     "AgentInputError",
+    "AgentModelUnavailableError",
+    "AgentPaymentRequiredError",
+    "AgentPermissionError",
     "AgentRateLimitError",
     "AgentResponseError",
     "AgentTimeoutError",
     "AgentValidationError",
+    "DEFAULT_OPENROUTER_MODEL",
     "MAX_FEEDBACK_ITEM_CHARS",
     "MAX_FEEDBACK_ITEMS_PER_CHANNEL",
     "MAX_FEEDBACK_TOTAL_CHARS",
+    "OPENROUTER_URL",
     "REQUEST_TIMEOUT",
     "RevisionFeedback",
     "combine_revision_feedback",
@@ -95,7 +116,7 @@ class AgentError(Exception):
 
 
 class AgentConfigurationError(AgentError):
-    """Missing or unusable Groq configuration or SDK."""
+    """Missing or unusable OpenRouter configuration or SDK."""
 
     code = "configuration_error"
 
@@ -107,19 +128,49 @@ class AgentInputError(AgentError):
 
 
 class AgentAPIError(AgentError):
-    """The Groq SDK or API request failed."""
+    """The OpenRouter HTTP or API request failed."""
 
     code = "api_error"
 
 
+class AgentAuthenticationError(AgentAPIError):
+    """OpenRouter rejected the API key (HTTP 401)."""
+
+    code = "authentication_error"
+
+
+class AgentPermissionError(AgentAPIError):
+    """OpenRouter denied access or permissions (HTTP 403)."""
+
+    code = "permission_error"
+
+
+class AgentPaymentRequiredError(AgentAPIError):
+    """OpenRouter reported insufficient credits or payment required (HTTP 402)."""
+
+    code = "payment_required"
+
+
+class AgentModelUnavailableError(AgentAPIError):
+    """The requested OpenRouter model or endpoint was unavailable."""
+
+    code = "model_unavailable"
+
+
+class AgentContextLengthError(AgentAPIError):
+    """The request exceeded the OpenRouter model context limit."""
+
+    code = "context_length"
+
+
 class AgentRateLimitError(AgentAPIError):
-    """The Groq API rate limit was reached."""
+    """The OpenRouter API rate limit was reached."""
 
     code = "rate_limit"
 
 
 class AgentTimeoutError(AgentAPIError):
-    """The Groq API request timed out."""
+    """The OpenRouter API request timed out."""
 
     code = "timeout"
 
@@ -320,62 +371,180 @@ def _json_data(value: Any, *, field: str) -> str:
 
 
 def _load_config() -> tuple[str, str]:
-    api_key = os.environ.get("GROQ_API_KEY")
-    model = os.environ.get("GROQ_MODEL")
+    api_key = os.environ.get("OPENROUTER_API_KEY")
     if not _is_non_empty_string(api_key):
-        raise AgentConfigurationError("GROQ_API_KEY is not set.")
-    if not _is_non_empty_string(model):
-        raise AgentConfigurationError("GROQ_MODEL is not set.")
-    return api_key.strip(), model.strip()
+        raise AgentConfigurationError("OPENROUTER_API_KEY is not set.")
+    raw_model = os.environ.get("OPENROUTER_MODEL")
+    model = (
+        raw_model.strip()
+        if _is_non_empty_string(raw_model)
+        else DEFAULT_OPENROUTER_MODEL
+    )
+    return api_key.strip(), model
 
 
-def _make_client(api_key: str) -> Any:
-    if Groq is None:
-        raise AgentConfigurationError(
-            "The 'groq' package is not installed. Install requirements.txt."
+def _make_client() -> httpx.Client:
+    """Create a short-lived httpx client with explicit timeout and zero retries."""
+    transport = httpx.HTTPTransport(retries=0)
+    return httpx.Client(
+        timeout=REQUEST_TIMEOUT,
+        follow_redirects=False,
+        transport=transport,
+    )
+
+
+http_client_factory: Callable[[], httpx.Client] = _make_client
+
+
+def _safe_request_id(response: httpx.Response | None) -> str | None:
+    if response is None:
+        return None
+    for header in ("x-request-id", "cf-ray"):
+        value = response.headers.get(header)
+        if isinstance(value, str) and value.strip():
+            clean = "".join(
+                ch for ch in value.strip()[:80] if ch.isalnum() or ch in "-_."
+            )
+            if clean:
+                return clean
+    return None
+
+
+def _error_detail(
+    status_code: int | None, request_id: str | None = None
+) -> str:
+    detail = ""
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        detail += f" HTTP {status_code}."
+    if request_id:
+        detail += f" Request ID: {request_id}."
+    return detail
+
+
+def _classify_status_error(
+    status_code: int | None,
+    message_text: str,
+    *,
+    request_id: str | None = None,
+) -> AgentError:
+    """Map an HTTP status code and provider message without echoing raw text."""
+    detail = _error_detail(status_code, request_id)
+    lowered = message_text.lower()
+
+    if status_code == 401:
+        return AgentAuthenticationError(
+            "OpenRouter authentication failed." + detail
         )
+    if status_code == 402:
+        return AgentPaymentRequiredError(
+            "OpenRouter reported insufficient credits or payment required."
+            + detail
+        )
+    if status_code == 403:
+        return AgentPermissionError(
+            "OpenRouter permission or account access was denied." + detail
+        )
+    if status_code == 429:
+        return AgentRateLimitError("OpenRouter rate limit exceeded." + detail)
+    if status_code in (408, 504):
+        return AgentTimeoutError("OpenRouter request timed out." + detail)
+    if (
+        status_code == 413
+        or "context length" in lowered
+        or "maximum context" in lowered
+        or "too many tokens" in lowered
+    ):
+        return AgentContextLengthError(
+            "OpenRouter request exceeded the model context limit." + detail
+        )
+    if (
+        status_code in (404, 503)
+        or "no endpoints found" in lowered
+        or "model not found" in lowered
+        or "is not a valid model" in lowered
+        or "model is currently" in lowered
+        or "provider returned error" in lowered
+    ):
+        return AgentModelUnavailableError(
+            "OpenRouter model or provider is unavailable." + detail
+        )
+    if status_code == 400:
+        return AgentAPIError("OpenRouter rejected the request." + detail)
+    if isinstance(status_code, int) and 500 <= status_code < 600:
+        return AgentAPIError("OpenRouter provider error." + detail)
+    return AgentAPIError("OpenRouter API request failed." + detail)
+
+
+def _response_error(response: httpx.Response) -> AgentError:
+    """Classify a non-2xx OpenRouter HTTP response without leaking body text."""
+    message_text = ""
     try:
-        return Groq(
-            api_key=api_key,
-            timeout=REQUEST_TIMEOUT,
-            max_retries=0,
-        )
-    except AgentError:
-        raise
-    except Exception as exc:
-        raise AgentConfigurationError("Could not initialize the Groq client.") from exc
+        body = response.json()
+    except (ValueError, TypeError):
+        body = None
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            raw_message = err.get("message")
+            if isinstance(raw_message, str):
+                message_text = raw_message
+    return _classify_status_error(
+        response.status_code,
+        message_text,
+        request_id=_safe_request_id(response),
+    )
+
+
+def _embedded_error(data: dict[str, Any], response: httpx.Response) -> AgentError | None:
+    """Handle OpenRouter HTTP 200 payloads that carry an ``error`` object."""
+    err = data.get("error")
+    if not isinstance(err, dict):
+        return None
+    raw_code = err.get("code")
+    status_code = (
+        raw_code
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool)
+        else None
+    )
+    raw_message = err.get("message")
+    message_text = raw_message if isinstance(raw_message, str) else ""
+    return _classify_status_error(
+        status_code,
+        message_text,
+        request_id=_safe_request_id(response),
+    )
 
 
 def _api_error(exc: Exception) -> AgentError:
-    """Map SDK/API failures to stable exceptions without exposing details."""
-    name = type(exc).__name__.lower()
-    status_code = getattr(exc, "status_code", None)
-    if "ratelimit" in name or "rate_limit" in name or str(status_code) == "429":
-        return AgentRateLimitError("Groq API rate limit exceeded.")
-    if "timeout" in name or isinstance(exc, TimeoutError):
-        return AgentTimeoutError("Groq API request timed out.")
-    return AgentAPIError(f"Groq API request failed ({type(exc).__name__}).")
+    """Map httpx/network failures to stable exceptions without exposing secrets."""
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        return AgentTimeoutError("OpenRouter request timed out.")
+    if isinstance(exc, httpx.ConnectError):
+        return AgentAPIError("OpenRouter connection failed.")
+    if isinstance(exc, httpx.RequestError):
+        return AgentAPIError("OpenRouter request failed due to a network error.")
+    return AgentAPIError(
+        f"OpenRouter API request failed ({type(exc).__name__})."
+    )
 
 
-def _get_field(obj: Any, name: str) -> Any:
-    if isinstance(obj, dict):
-        return obj.get(name)
-    return getattr(obj, name, None)
-
-
-def _extract_content(response: Any) -> str:
-    choices = _get_field(response, "choices")
+def _extract_content(response_data: Any) -> str:
+    if not isinstance(response_data, dict):
+        raise AgentResponseError("OpenRouter response JSON must be an object.")
+    choices = response_data.get("choices")
     if not isinstance(choices, (list, tuple)) or not choices:
-        raise AgentResponseError("Groq response did not contain any choices.")
-    message = _get_field(choices[0], "message")
-    content = _get_field(message, "content")
+        raise AgentResponseError("OpenRouter response did not contain any choices.")
+    first = choices[0]
+    message = first.get("message") if isinstance(first, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
-        raise AgentResponseError("Groq response did not contain JSON content.")
+        raise AgentResponseError("OpenRouter response did not contain JSON content.")
     return content
 
 
 def _chat_json(
-    client: Any,
+    client: httpx.Client,
+    api_key: str,
     model: str,
     *,
     system_prompt: str,
@@ -383,28 +552,54 @@ def _chat_json(
     action: str,
 ) -> dict[str, Any]:
     user_content = _json_data(payload, field=action)
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_content},
-    ]
+    request_body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "response_format": {"type": "json_object"},
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            response_format={"type": "json_object"},
+        response = client.post(
+            OPENROUTER_URL,
+            headers=headers,
+            json=request_body,
         )
     except AgentError:
         raise
     except Exception as exc:
         raise _api_error(exc) from exc
 
-    content = _extract_content(response)
+    if not (200 <= response.status_code < 300):
+        raise _response_error(response)
+
+    try:
+        outer = response.json()
+    except (ValueError, TypeError) as exc:
+        raise AgentResponseError(
+            "OpenRouter HTTP response was not valid JSON."
+        ) from exc
+
+    if not isinstance(outer, dict):
+        raise AgentResponseError("OpenRouter HTTP response JSON must be an object.")
+
+    embedded = _embedded_error(outer, response)
+    if embedded is not None:
+        raise embedded
+
+    content = _extract_content(outer)
     try:
         data = json.loads(content)
     except (json.JSONDecodeError, TypeError) as exc:
-        raise AgentResponseError("Groq response was not valid JSON.") from exc
+        raise AgentResponseError("OpenRouter response was not valid JSON.") from exc
     if not isinstance(data, dict):
-        raise AgentResponseError("Groq response JSON must be an object.")
+        raise AgentResponseError("OpenRouter response JSON must be an object.")
     return data
 
 
@@ -685,7 +880,7 @@ def summarize(
     evidence: list[dict[str, Any]],
     feedback: RevisionFeedback | str | None = None,
 ) -> dict[str, Any]:
-    """Generate a validated research report from evidence using Groq.
+    """Generate a validated research report from evidence using OpenRouter.
 
     Returns only ``title``, ``key_points`` (each with only ``text`` and
     ``evidence_ids``), ``takeaway``, and ``limitations``.  Unknown model fields
@@ -697,20 +892,29 @@ def summarize(
     evidence_payload, evidence_by_id = prepare_evidence(evidence)
     clean_feedback = sanitize_revision_feedback(feedback)
     api_key, model = _load_config()
-    client = _make_client(api_key)
-
     payload = {
         "topic": clean_topic,
         "feedback": clean_feedback,
         "evidence": evidence_payload,
     }
-    data = _chat_json(
-        client,
-        model,
-        system_prompt=_SUMMARIZE_SYSTEM_PROMPT,
-        payload=payload,
-        action="summarize",
-    )
+    try:
+        client = http_client_factory()
+    except AgentError:
+        raise
+    except Exception as exc:
+        raise AgentConfigurationError(
+            "Could not initialize the OpenRouter HTTP client."
+        ) from exc
+
+    with client:
+        data = _chat_json(
+            client,
+            api_key,
+            model,
+            system_prompt=_SUMMARIZE_SYSTEM_PROMPT,
+            payload=payload,
+            action="summarize",
+        )
     sanitized_report, issues, validation_feedback = validate_and_sanitize_report(
         data, evidence_by_id, allow_partial=True
     )
@@ -935,12 +1139,12 @@ def evaluate(
     evidence: list[dict[str, Any]],
     report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Evaluate a report against evidence using Groq.
+    """Evaluate a report against evidence using OpenRouter.
 
     Returns ``{"status": "approved" | "needs_revision" | "failed",
     "feedback": str, "issues": list[str]}``.  Reports with invalid structure
     or unknown evidence IDs are rejected in code as ``needs_revision`` without
-    calling Groq.  The model must return a check for every key point with
+    calling OpenRouter.  The model must return a check for every key point with
     supporting evidence IDs and exact quotations from those evidence texts;
     Python validates those anchors and derives the final status.  Exact quote
     matching is an evidence-anchor check, not a proof of semantic entailment;
@@ -961,17 +1165,27 @@ def evaluate(
         }
 
     api_key, model = _load_config()
-    client = _make_client(api_key)
     payload = {
         "topic": clean_topic,
         "report": clean_report,
         "evidence": evidence_payload,
     }
-    data = _chat_json(
-        client,
-        model,
-        system_prompt=_EVALUATE_SYSTEM_PROMPT,
-        payload=payload,
-        action="evaluate",
-    )
+    try:
+        client = http_client_factory()
+    except AgentError:
+        raise
+    except Exception as exc:
+        raise AgentConfigurationError(
+            "Could not initialize the OpenRouter HTTP client."
+        ) from exc
+
+    with client:
+        data = _chat_json(
+            client,
+            api_key,
+            model,
+            system_prompt=_EVALUATE_SYSTEM_PROMPT,
+            payload=payload,
+            action="evaluate",
+        )
     return _derive_evaluation(data, clean_report, evidence_by_id)
