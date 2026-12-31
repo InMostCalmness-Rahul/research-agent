@@ -293,11 +293,11 @@ Run only the dashboard tests:
 
 Current verified results (collected counts, verified with `pytest --collect-only -q`):
 
-- Complete suite: **792 passed** (287 Tiffin engine tests, 75 evidence-retrieval tests, 227 OpenRouter-agent tests, 152 pipeline tests, 30 FastAPI integration tests, 7 metrics tests, and 14 dashboard tests).
+- Complete suite: **795 passed** (287 Tiffin engine tests, 75 evidence-retrieval tests, 227 OpenRouter-agent tests, 155 pipeline tests, 30 FastAPI integration tests, 7 metrics tests, and 14 dashboard tests).
 - `tests\test_engine.py`: **287 passed**.
 - `tests\test_research.py`: **75 passed**.
 - `tests\test_agents.py`: **227 passed**.
-- `tests\test_pipeline.py`: **152 passed**.
+- `tests\test_pipeline.py`: **155 passed**.
 - `tests\test_app.py`: **30 passed**.
 - `tests\test_metrics.py`: **7 passed**.
 - `tests\test_dashboard.py`: **14 passed**.

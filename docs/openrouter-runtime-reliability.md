@@ -27,7 +27,7 @@ requirements.
 - Semantic revision budget: `MAX_REVISIONS = 2` (at most 3 summarizer + 3 evaluator attempts)
 - Timeout retry budget: `MAX_TIMEOUT_RETRIES = 1`, shared across stages
 - Token-limit length retry budget: `MAX_LENGTH_RETRIES = 1`, shared across stages, independent of timeouts
-- Latest test status: **792 passed**; one live end-to-end OpenRouter run on 2026-12-31 ended `approved` (research question "What is an API?"); `pip check` clean; `git diff --check` clean
+- Latest test status: **795 passed**; one live end-to-end OpenRouter run on 2026-12-31 ended `approved` (research question "What is an API?"); `pip check` clean; `git diff --check` clean
 
 ## 1. Current architecture findings
 
@@ -238,7 +238,7 @@ Planned future phases (not implemented): transient-provider retry, model-level a
 
 Current results (after Phase 2B):
 
-- Complete suite: **792 passed** — 287 Tiffin engine, 75 evidence-retrieval, 227 OpenRouter-agent, 152 pipeline, 30 FastAPI integration, 7 metrics, 14 dashboard.
+- Complete suite: **795 passed** — 287 Tiffin engine, 75 evidence-retrieval, 227 OpenRouter-agent, 155 pipeline, 30 FastAPI integration, 7 metrics, 14 dashboard.
 - `pip check`: clean.
 - `git diff --check`: exit 0.
 - Six original Tiffin engine SHA-256 hashes: unchanged against baseline.

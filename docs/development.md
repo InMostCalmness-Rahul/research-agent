@@ -162,12 +162,12 @@ The dashboard behavior tests execute the inline script from `web/index.html` wit
 
 Current verified counts (collected counts, verified with `pytest --collect-only -q`):
 
-- Complete suite: **792 passed**.
-- Collected tests: 792 total, consisting of 287 integrated Tiffin engine tests, 75 `research-agent` evidence-retrieval tests, 227 OpenRouter-agent tests, 152 pipeline tests, 30 FastAPI integration tests, 7 metrics tests, and 14 dashboard tests.
+- Complete suite: **795 passed**.
+- Collected tests: 795 total, consisting of 287 integrated Tiffin engine tests, 75 `research-agent` evidence-retrieval tests, 227 OpenRouter-agent tests, 155 pipeline tests, 30 FastAPI integration tests, 7 metrics tests, and 14 dashboard tests.
 - `tests/test_engine.py`: 287 passed.
 - `tests/test_research.py`: 75 passed.
 - `tests/test_agents.py`: 227 passed.
-- `tests/test_pipeline.py`: 152 passed.
+- `tests/test_pipeline.py`: 155 passed.
 - `tests/test_app.py`: 30 passed.
 - `tests/test_metrics.py`: 7 passed.
 - `tests/test_dashboard.py`: 14 passed.
