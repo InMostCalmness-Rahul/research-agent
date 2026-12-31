@@ -88,6 +88,10 @@ async def await_with_limits(
     After a successful return the logical deadline is checked again: a result
     that arrives after the deadline (for example from cancellation-resistant
     async work) is discarded and replaced by ``PipelineDeadlineExhausted``.
+    A stage-timeout context that expired on a late return is likewise enforced:
+    when the deadline is bound to the job this raises
+    ``PipelineDeadlineExhausted``; otherwise it raises an ordinary
+    ``TimeoutError`` so the caller's timeout-retry budget handles it.
     """
     remaining = remaining_seconds(deadline_at)
     if remaining is not None and remaining <= 0:
@@ -122,6 +126,13 @@ async def await_with_limits(
                     if stage_cm.expired() and deadline_binding:
                         raise PipelineDeadlineExhausted(stage)
                     raise
+                # A cancellation-resistant coroutine may swallow the
+                # stage-timeout cancellation and return a late result.
+                # The stage timeout must still be enforced.
+                if stage_cm.expired():
+                    if deadline_binding:
+                        raise PipelineDeadlineExhausted(stage)
+                    raise TimeoutError(f"{stage} stage timeout exceeded")
             # Logical deadline: discard a result that arrives after expiry.
             # ``job_cm.expired()`` also catches a cancellation-resistant
             # coroutine that swallowed cancellation and returned a late value.

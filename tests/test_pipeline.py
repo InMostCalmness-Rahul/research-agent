@@ -3165,6 +3165,80 @@ def test_cancellation_resistant_stage_is_discarded_and_cleaned_up():
     assert pending == set()
 
 
+def test_await_with_limits_stage_timeout_rejects_late_cancellation_resistant_result():
+    """A cancellation-resistant coroutine that swallows the stage-timeout
+    cancellation must still be rejected as an ordinary stage timeout when the
+    job deadline is not yet binding (deadline_binding=False)."""
+
+    async def run():
+        async def resistant_factory():
+            try:
+                await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                # Swallow cancellation and return a late result anyway.
+                await asyncio.sleep(0.05)
+                return "late-result"
+            return "early-result"
+
+        with pytest.raises(TimeoutError) as excinfo:
+            await deadline.await_with_limits(
+                resistant_factory,
+                stage="summarize",
+                timeout=0.05,
+                deadline_at=time.perf_counter() + 60.0,
+            )
+        assert "stage timeout" in str(excinfo.value).lower()
+
+    asyncio.run(run())
+
+
+def test_await_with_limits_job_deadline_binding_classifies_as_pipeline_deadline():
+    """When the remaining job budget is at or below the stage timeout
+    (deadline_binding=True), stage-timeout expiry is classified as
+    PipelineDeadlineExhausted, not an ordinary TimeoutError."""
+
+    async def run():
+        async def hanging_factory():
+            await asyncio.sleep(0.2)
+
+        with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+            await deadline.await_with_limits(
+                hanging_factory,
+                stage="find",
+                timeout=60.0,
+                deadline_at=time.perf_counter() + 0.05,
+            )
+        assert excinfo.value.stage == "find"
+
+    asyncio.run(run())
+
+
+def test_await_with_limits_external_cancellation_propagates():
+    """External asyncio.CancelledError must propagate unchanged even when a
+    stage timeout is configured and the job deadline is far in the future."""
+
+    async def run():
+        blocked = asyncio.Event()
+
+        async def hanging_factory():
+            await blocked.wait()
+
+        task = asyncio.create_task(
+            deadline.await_with_limits(
+                hanging_factory,
+                stage="summarize",
+                timeout=60.0,
+                deadline_at=time.perf_counter() + 120.0,
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
 def test_concurrent_pipeline_calls_do_not_share_deadline_state(caplog):
     caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
 

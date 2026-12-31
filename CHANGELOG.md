@@ -4,6 +4,12 @@ No release versions or dates have been assigned. Entries are grouped by complete
 
 ## Unreleased
 
+### Successful live OpenRouter end-to-end run (2026-12-31)
+
+- **Observation:** one live end-to-end research run against the direct-`httpx` OpenRouter integration completed with outcome `approved`. Research question: "What is an API?"; approximately 5 evidence items retrieved; Find approximately 3.15 s; research duration approximately 6.03 s; first summarization response returned HTTP 200 with `finish_reason=length` and `empty_or_non_string_content`, then a technical summarization retry succeeded; summarizer serving model `nvidia/nemotron-3.5-super-vl:free`; evaluator serving model `particle-ai/particle-1:free`; evaluation succeeded; semantic revisions 0; technical retries 1; total pipeline duration approximately 87.8 s; total deadline budget 240 s; deadline exhausted: false.
+- **Interpretation:** one successful live run proves the end-to-end path can succeed; it does not establish statistical reliability or research quality, and it is not a claim of broad production readiness. Earlier live runs ended `failed` on unparseable HTTP 200 responses and empty-content `finish_reason=length` truncations.
+- **No code changes:** this is an observation record only; no application code, dependencies, tests, or Git history were modified.
+
 ### Total pipeline execution deadline (Phase 2B)
 
 - **Problem:** the 55-second per-request OpenRouter watchdog, 60-second stage waits, and revision/retry budgets individually bounded each stage, but there was no single absolute budget spanning retrieval, summarization, evaluation, semantic revisions, and technical retries. A request with several slow stages could run for minutes, and a deadline expiry had no distinct, safe failure classification.

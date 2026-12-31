@@ -27,10 +27,10 @@ Make every research request diagnosable from safe, structured operational record
 - Finish-reason normalisation: `finish_reason` is normalised to `stop`, `length`, `content_filter`, `tool_calls`, or `unknown`.
 - Pipeline and stage metrics: one JSON line per stage (`find`, `inspect`, `open`, `research`, `openrouter`, `summarize`, `evaluate`, `revision`, `pipeline`) with durations, outcomes, attempts, and revisions.
 - Safe operational logging: `metrics.py` allowlists and bounds every field; API keys, environment values, topics, prompts, feedback, URLs, titles, evidence text, report content, and model responses can never be recorded. `app.main()` writes to stderr and the gitignored `logs/metrics.jsonl`.
+- Request-scoped correlation IDs: a bounded per-request correlation id (random UUID hex, independent of user content and API keys) is generated once per `run_pipeline()` call and recorded on every stage record via the metrics field allowlist. The `openrouter` request record and the `summarize`/`evaluate` stage record of the same attempt are joined by this correlation id. Bounded `technical_retries` counters are recorded on `summarize` and `evaluate` stage records, incremented only for token-limit/timeout technical retries (never semantic revisions). Both fields are log-only and never appear in API responses or the dashboard.
 
 ### Remaining improvements
 
-- **Correlation IDs.** Today an `openrouter` request record and the `summarize`/`evaluate` stage record of the same attempt are correlated only by adjacent timestamps. A bounded per-request correlation id would join them reliably across records and processes.
 - **Better refusal diagnostics.** A provider refusal currently surfaces only as `empty_or_non_string_content` plus `finish_reason`; refusal *text* is deliberately never read or recorded. A safe, structured refusal signal (a flag, not content) could distinguish refusals from other empty replies.
 - **Metrics failure isolation.** `metrics.record()` already swallows its own errors, but `metrics.install()` (directory creation and file-handler setup) is not yet guarded: an unwritable log path would raise out of `app.main()` instead of degrading to stderr-only metrics.
 
@@ -40,7 +40,6 @@ None. Builds only on the existing `metrics.py`, `agents.py`, `pipeline.py`, and 
 
 ### Acceptance criteria (for the remaining improvements)
 
-- Every record produced during one request can be joined by a correlation id without recording request content.
 - Refusal, truncation (`finish_reason=length`), and empty-content outcomes are distinguishable in metrics while refusal text stays unrecorded.
 - A failing metrics sink can never prevent the application from starting or serving requests.
 

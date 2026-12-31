@@ -27,7 +27,7 @@ requirements.
 - Semantic revision budget: `MAX_REVISIONS = 2` (at most 3 summarizer + 3 evaluator attempts)
 - Timeout retry budget: `MAX_TIMEOUT_RETRIES = 1`, shared across stages
 - Token-limit length retry budget: `MAX_LENGTH_RETRIES = 1`, shared across stages, independent of timeouts
-- Latest test status: **792 passed**; no live OpenRouter requests during Phase 2/2A/2B; `pip check` clean; `git diff --check` clean
+- Latest test status: **792 passed**; one live end-to-end OpenRouter run on 2026-12-31 ended `approved` (research question "What is an API?"); `pip check` clean; `git diff --check` clean
 
 ## 1. Current architecture findings
 
@@ -274,10 +274,10 @@ Test strategy (offline, no live API), including implemented coverage:
 
 ## Related documents
 
-- `AGENTS.md` — project contract and retry policy.
-- `docs/architecture.md` — implemented components and retry loop.
-- `docs/api.md` — `/research` contract and retry rules.
-- `docs/development.md` — test counts and runtime notes.
-- `docs/security-and-privacy.md` — privacy boundaries for metrics and dashboard.
-- `docs/analytics-and-dashboard.md` — current observability vs planned SQLite analytics.
-- `ROADMAP.md` — ten-phase plan; Phase 2 Persistent Analytics is the SQLite item.
+- [`AGENTS.md`](../AGENTS.md) — project contract and retry policy.
+- [`docs/architecture.md`](architecture.md) — implemented components and retry loop.
+- [`docs/api.md`](api.md) — `/research` contract and retry rules.
+- [`docs/development.md`](development.md) — test counts and runtime notes.
+- [`docs/security-and-privacy.md`](security-and-privacy.md) — privacy boundaries for metrics and dashboard.
+- [`docs/analytics-and-dashboard.md`](analytics-and-dashboard.md) — current observability vs planned SQLite analytics.
+- [`ROADMAP.md`](../ROADMAP.md) — ten-phase plan; Phase 2 Persistent Analytics is the SQLite item.

@@ -112,7 +112,9 @@ The table below lists every protection this document describes, with its actual 
 | Authentication and authorisation | **Planned** | Phase 10; the app is single-user and local-only until then. Do not expose it beyond `127.0.0.1` before authentication exists. |
 | Monitoring/alerting and security hardening for non-local use | **Planned** | Phase 10 of [ROADMAP.md](../ROADMAP.md). |
 | Configured-only model fallback (never automatic paid fallback) | **Planned** | Phase 7 of [ROADMAP.md](../ROADMAP.md); today no fallback of any kind is configured. |
-| Correlation IDs, structured refusal signal, metrics-install failure isolation | **Planned** | Phase 1 remaining improvements in [ROADMAP.md](../ROADMAP.md). |
+| Correlation IDs and bounded technical-retry metrics | **Existing** | A bounded per-request `correlation_id` (random UUID hex, content- and key-free) joins every stage record for one request; `technical_retries` counts token-limit/timeout technical retries on `summarize`/`evaluate` records only; both are log-only and never appear in API responses or the dashboard. |
+| Structured refusal signal | **Planned** | Phase 1 remaining improvement in [ROADMAP.md](../ROADMAP.md); refusal text is deliberately never read or recorded. |
+| Metrics-install failure isolation | **Planned** | Phase 1 remaining improvement in [ROADMAP.md](../ROADMAP.md); `metrics.record()` never raises, but `metrics.install()` is not yet guarded against an unwritable log path. |
 
 No protection listed here should be read as a guarantee of security. This application is intended for local testing; it has no encryption at rest, no multi-user isolation, no rate limiting of its own, and no intrusion detection.
 
