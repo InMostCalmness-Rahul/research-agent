@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
 import httpx
+
+import metrics
 
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 if _ENV_PATH.is_file():
@@ -38,10 +42,43 @@ if _ENV_PATH.is_file():
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+# Total wall-clock deadline for one chat-completions request.  It bounds the
+# httpx per-phase timeouts (which a trickling response can otherwise defeat)
+# and stays below pipeline.SUMMARIZE_TIMEOUT / pipeline.EVALUATE_TIMEOUT so the
+# worker thread always exits first instead of surviving the outer wait_for.
 REQUEST_TIMEOUT = 55.0
+# Output caps bound worst-case generation latency.  They are generous relative
+# to normal outputs (a report is well under 2048 tokens; an evaluator reply
+# with verbatim quotes well under 4096) so truncation is a runaway guard, not a
+# routine failure mode.
+SUMMARIZE_MAX_TOKENS = 2048
+EVALUATE_MAX_TOKENS = 4096
+# Per-passage bound for prompt payloads only.  Evidence lookup text (used for
+# exact-quote validation) and API responses keep the full slice text.
+EVIDENCE_TEXT_LIMIT = 4000
 MAX_FEEDBACK_ITEMS_PER_CHANNEL = 4
 MAX_FEEDBACK_ITEM_CHARS = 600
 MAX_FEEDBACK_TOTAL_CHARS = 2400
+
+# Internal response-diagnostic categories for HTTP 200 replies whose payload
+# could not be used.  They describe *where* parsing stopped - never what the
+# model wrote.  Recorded as the metrics "reason" on the openrouter stage and
+# exposed on ``AgentResponseError.category``; not part of the public error
+# contract (the error code stays ``invalid_response``).
+RESPONSE_DIAGNOSTIC_CATEGORIES = (
+    "body_not_json",
+    "not_object",
+    "no_choices",
+    "empty_or_non_string_content",
+    "content_not_json",
+    "content_not_object",
+)
+
+# Bounded finish_reason values recorded for HTTP 200 responses.  Anything
+# else (missing, non-string, or provider-specific) normalizes to "unknown".
+FINISH_REASONS = frozenset(
+    {"stop", "length", "content_filter", "tool_calls", "unknown"}
+)
 
 
 class RevisionFeedback(TypedDict):
@@ -76,12 +113,17 @@ __all__ = [
     "AgentTimeoutError",
     "AgentValidationError",
     "DEFAULT_OPENROUTER_MODEL",
+    "EVIDENCE_TEXT_LIMIT",
+    "EVALUATE_MAX_TOKENS",
+    "FINISH_REASONS",
     "MAX_FEEDBACK_ITEM_CHARS",
     "MAX_FEEDBACK_ITEMS_PER_CHANNEL",
     "MAX_FEEDBACK_TOTAL_CHARS",
     "OPENROUTER_URL",
     "REQUEST_TIMEOUT",
+    "RESPONSE_DIAGNOSTIC_CATEGORIES",
     "RevisionFeedback",
+    "SUMMARIZE_MAX_TOKENS",
     "combine_revision_feedback",
     "evaluate",
     "prepare_evidence",
@@ -97,6 +139,10 @@ class AgentError(Exception):
 
     ``code`` is a stable machine-readable category for the pipeline.
     ``issues`` carries validation/evaluation details when available.
+    ``category`` is an optional internal diagnostic label (for example the
+    response-parsing failure categories used by ``AgentResponseError``).  It
+    is recorded in metrics only, is never part of the public error contract,
+    and never contains model output, prompts, or evidence text.
     Error messages never contain API keys or evidence text.
     """
 
@@ -108,10 +154,12 @@ class AgentError(Exception):
         *,
         code: str | None = None,
         issues: list[str] | None = None,
+        category: str | None = None,
     ) -> None:
         self.code = code or type(self).code
         self.message = message
         self.issues = list(issues) if issues else []
+        self.category = category
         super().__init__(message)
 
 
@@ -176,9 +224,18 @@ class AgentTimeoutError(AgentAPIError):
 
 
 class AgentResponseError(AgentError):
-    """The SDK reply was malformed or did not match the expected structure."""
+    """The SDK reply was malformed or did not match the expected structure.
+
+    ``finish_reason`` is an internal normalized diagnostic (one of
+    ``FINISH_REASONS`` when the HTTP 200 payload was parsed, otherwise
+    ``None``) set by the OpenRouter request path.  It lets the pipeline
+    distinguish token-limit truncation (empty/non-string content or
+    unparseable truncated JSON) from other failures without exposing model
+    output or diagnostics in API responses.
+    """
 
     code = "invalid_response"
+    finish_reason: str | None = None
 
 
 class AgentValidationError(AgentResponseError):
@@ -322,6 +379,23 @@ def revision_feedback_text(feedback: Any) -> str | None:
     return " ".join(messages)
 
 
+def _bounded_text(text: str) -> str:
+    """Bound prompt-side passage text at a word boundary, with no marker.
+
+    Only the prompt payload is bounded; the evidence lookup (used by
+    exact-quote validation) and the API response keep the full slice text.
+    A plain prefix keeps validation sound: every quotation the model can
+    produce from the bounded text also appears in the full evidence text.
+    Truncation markers would break that invariant, so none are added.
+    """
+    if len(text) <= EVIDENCE_TEXT_LIMIT:
+        return text
+    cut = text.rfind(" ", 0, EVIDENCE_TEXT_LIMIT)
+    if cut < EVIDENCE_TEXT_LIMIT // 2:
+        cut = EVIDENCE_TEXT_LIMIT
+    return text[:cut].rstrip()
+
+
 def prepare_evidence(
     evidence: Any,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -329,6 +403,9 @@ def prepare_evidence(
 
     Rejects non-lists, empty lists, non-objects, missing/blank ``id`` or
     ``text``, and duplicate evidence IDs (after whitespace trimming).
+    The payload (what the model sees) bounds each passage at
+    ``EVIDENCE_TEXT_LIMIT``; the lookup (what validation checks against)
+    always keeps the full text.
     """
     if not isinstance(evidence, list) or not evidence:
         raise AgentInputError("'evidence' must be a non-empty list.")
@@ -351,7 +428,8 @@ def prepare_evidence(
         for field in ("url", "title", "date", "trust", "warnings"):
             if field in item:
                 entry[field] = item[field]
-        payload.append(entry)
+        bounded = _bounded_text(text)
+        payload.append(entry if bounded == text else {**entry, "text": bounded})
         lookup[evidence_id] = entry
     return payload, lookup
 
@@ -396,6 +474,45 @@ def _make_client() -> httpx.Client:
 http_client_factory: Callable[[], httpx.Client] = _make_client
 
 
+class _TotalDeadline:
+    """Hard wall-clock deadline for one in-flight HTTP request.
+
+    ``httpx``'s timeout applies per phase, so a response that keeps
+    trickling bytes (headers early, body slowly) can run past it
+    indefinitely.  Closing the client from a watchdog thread aborts the
+    blocked read, letting the worker thread raise ``AgentTimeoutError``
+    and exit promptly instead of surviving ``pipeline``'s outer
+    ``asyncio.wait_for`` cancellation as an orphaned thread.
+    """
+
+    def __init__(self, client: httpx.Client, seconds: float) -> None:
+        self._client = client
+        self._seconds = seconds
+        self._timer: threading.Timer | None = None
+        self.fired = False
+        self.cancelled = False
+
+    def __enter__(self) -> "_TotalDeadline":
+        if self._seconds > 0:
+            self._timer = threading.Timer(self._seconds, self._fire)
+            self._timer.daemon = True
+            self._timer.start()
+        return self
+
+    def _fire(self) -> None:
+        self.fired = True
+        try:
+            self._client.close()
+        except Exception:
+            pass
+
+    def __exit__(self, *_exc: Any) -> bool:
+        if self._timer is not None and not self.fired:
+            self._timer.cancel()
+            self.cancelled = True
+        return False
+
+
 def _safe_request_id(response: httpx.Response | None) -> str | None:
     if response is None:
         return None
@@ -408,6 +525,51 @@ def _safe_request_id(response: httpx.Response | None) -> str | None:
             if clean:
                 return clean
     return None
+
+
+def _safe_model_id(value: Any, api_key: str | None = None) -> str | None:
+    """Sanitize a provider-reported serving model id for metrics.
+
+    Keeps at most 80 ASCII model-identifier characters (letters, digits and
+    ``-_.:/``); everything else is dropped.  Returns ``None`` (field omitted)
+    for non-strings, empty results, or any value that echoes or is a
+    significant part of the API key, so an environment value or credential
+    can never be recorded.  Never receives prompts, evidence, or the
+    response body.
+    """
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if api_key and len(api_key) >= 8:
+        # Refuse anything that contains the key or is a long substring of it
+        # (a hostile or malformed payload must not leak credential material).
+        if api_key in raw or (len(raw) >= 8 and raw in api_key):
+            return None
+    cleaned = "".join(
+        ch for ch in raw if ch.isascii() and (ch.isalnum() or ch in "-_.:/")
+    )[:80]
+    return cleaned or None
+
+
+def _response_finish_reason(response_data: dict[str, Any]) -> str:
+    """Normalized ``choices[0].finish_reason`` from a parsed 200 response.
+
+    Returns one of ``FINISH_REASONS``; missing, non-string, or unrecognized
+    provider values become ``"unknown"``.  Reads only the finish-reason
+    field, never message content.
+    """
+    choices = response_data.get("choices")
+    if isinstance(choices, (list, tuple)) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            raw = first.get("finish_reason")
+            if isinstance(raw, str):
+                normalized = raw.strip().lower()
+                if normalized in FINISH_REASONS:
+                    return normalized
+    return "unknown"
 
 
 def _error_detail(
@@ -530,15 +692,24 @@ def _api_error(exc: Exception) -> AgentError:
 
 def _extract_content(response_data: Any) -> str:
     if not isinstance(response_data, dict):
-        raise AgentResponseError("OpenRouter response JSON must be an object.")
+        raise AgentResponseError(
+            "OpenRouter response JSON must be an object.",
+            category="not_object",
+        )
     choices = response_data.get("choices")
     if not isinstance(choices, (list, tuple)) or not choices:
-        raise AgentResponseError("OpenRouter response did not contain any choices.")
+        raise AgentResponseError(
+            "OpenRouter response did not contain any choices.",
+            category="no_choices",
+        )
     first = choices[0]
     message = first.get("message") if isinstance(first, dict) else None
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
-        raise AgentResponseError("OpenRouter response did not contain JSON content.")
+        raise AgentResponseError(
+            "OpenRouter response did not contain JSON content.",
+            category="empty_or_non_string_content",
+        )
     return content
 
 
@@ -550,6 +721,7 @@ def _chat_json(
     system_prompt: str,
     payload: dict[str, Any],
     action: str,
+    max_tokens: int,
 ) -> dict[str, Any]:
     user_content = _json_data(payload, field=action)
     request_body = {
@@ -559,48 +731,105 @@ def _chat_json(
             {"role": "user", "content": user_content},
         ],
         "response_format": {"type": "json_object"},
+        "max_tokens": max_tokens,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
+    started = time.perf_counter()
+    response: httpx.Response | None = None
+    outcome = "ok"
+    category: str | None = None
+    serving_model: str | None = None
+    finish_reason: str | None = None
     try:
-        response = client.post(
-            OPENROUTER_URL,
-            headers=headers,
-            json=request_body,
-        )
-    except AgentError:
+        deadline = _TotalDeadline(client, REQUEST_TIMEOUT)
+        with deadline:
+            try:
+                response = client.post(
+                    OPENROUTER_URL,
+                    headers=headers,
+                    json=request_body,
+                )
+            except Exception as exc:
+                if deadline.fired:
+                    # The watchdog closed the client at the total deadline;
+                    # report a timeout, never the raw transport error.
+                    raise AgentTimeoutError(
+                        "OpenRouter request exceeded its total deadline."
+                    ) from None
+                raise _api_error(exc) from exc
+
+        if not (200 <= response.status_code < 300):
+            raise _response_error(response)
+
+        # Provider metadata for HTTP 200 responses: bounded, sanitized, and
+        # recorded for observability only - never the response body itself.
+        # Every 200 record carries a normalized finish_reason ("unknown" when
+        # the payload cannot be read); the serving model is recorded only
+        # when it is present and passes sanitization.
+        finish_reason = "unknown"
+        try:
+            outer = response.json()
+        except (ValueError, TypeError) as exc:
+            raise AgentResponseError(
+                "OpenRouter HTTP response was not valid JSON.",
+                category="body_not_json",
+            ) from exc
+
+        if not isinstance(outer, dict):
+            raise AgentResponseError(
+                "OpenRouter HTTP response JSON must be an object.",
+                category="not_object",
+            )
+
+        serving_model = _safe_model_id(outer.get("model"), api_key)
+        finish_reason = _response_finish_reason(outer)
+
+        embedded = _embedded_error(outer, response)
+        if embedded is not None:
+            raise embedded
+
+        content = _extract_content(outer)
+        try:
+            data = json.loads(content)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise AgentResponseError(
+                "OpenRouter response was not valid JSON.",
+                category="content_not_json",
+            ) from exc
+        if not isinstance(data, dict):
+            raise AgentResponseError(
+                "OpenRouter response JSON must be an object.",
+                category="content_not_object",
+            )
+        return data
+    except AgentError as exc:
+        outcome = exc.code
+        category = getattr(exc, "category", None)
+        if isinstance(exc, AgentResponseError) and finish_reason is not None:
+            # Internal diagnostic only: how the HTTP 200 generation ended.
+            exc.finish_reason = finish_reason
         raise
-    except Exception as exc:
-        raise _api_error(exc) from exc
-
-    if not (200 <= response.status_code < 300):
-        raise _response_error(response)
-
-    try:
-        outer = response.json()
-    except (ValueError, TypeError) as exc:
-        raise AgentResponseError(
-            "OpenRouter HTTP response was not valid JSON."
-        ) from exc
-
-    if not isinstance(outer, dict):
-        raise AgentResponseError("OpenRouter HTTP response JSON must be an object.")
-
-    embedded = _embedded_error(outer, response)
-    if embedded is not None:
-        raise embedded
-
-    content = _extract_content(outer)
-    try:
-        data = json.loads(content)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise AgentResponseError("OpenRouter response was not valid JSON.") from exc
-    if not isinstance(data, dict):
-        raise AgentResponseError("OpenRouter response JSON must be an object.")
-    return data
+    except Exception:
+        outcome = "error"
+        raise
+    finally:
+        # Duration, sanitized provider metadata, and outcome only: never the
+        # API key, prompt, evidence, report, or model response content.
+        metrics.record(
+            stage="openrouter",
+            action=action,
+            duration_ms=metrics.elapsed_ms(started),
+            status=outcome,
+            reason=category,
+            model=serving_model,
+            finish_reason=finish_reason,
+            request_id=_safe_request_id(response),
+            http_status=response.status_code if response is not None else None,
+        )
 
 
 def _rejected_point_label(index: int, point: Any, *, include_excerpt: bool) -> str:
@@ -914,6 +1143,7 @@ def summarize(
             system_prompt=_SUMMARIZE_SYSTEM_PROMPT,
             payload=payload,
             action="summarize",
+            max_tokens=SUMMARIZE_MAX_TOKENS,
         )
     sanitized_report, issues, validation_feedback = validate_and_sanitize_report(
         data, evidence_by_id, allow_partial=True
@@ -1187,5 +1417,6 @@ def evaluate(
             system_prompt=_EVALUATE_SYSTEM_PROMPT,
             payload=payload,
             action="evaluate",
+            max_tokens=EVALUATE_MAX_TOKENS,
         )
     return _derive_evaluation(data, clean_report, evidence_by_id)

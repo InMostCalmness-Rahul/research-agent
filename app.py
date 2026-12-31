@@ -23,6 +23,7 @@ import uvicorn
 from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse
 
+import metrics
 import pipeline
 import server
 
@@ -163,6 +164,9 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args(argv)
+    # Emit stage-duration metrics to stderr and logs/metrics.jsonl (one JSON
+    # line per stage; never keys, prompts, or evidence text).
+    metrics.install(str(BASE_DIR / "logs" / "metrics.jsonl"))
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
 

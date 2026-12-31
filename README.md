@@ -6,7 +6,7 @@ The intended end-to-end workflow is:
 
 > research question -> source discovery -> source inspection -> evidence extraction -> AI report generation -> evidence and citation validation -> report evaluation -> feedback-driven revision -> final report and evidence -> web dashboard
 
-The current repository implements the Tiffin search engine integrated from `agent-search-engine`, an in-process evidence-retrieval layer (`research.py`), an OpenRouter-backed summarization and evaluation module (`agents.py`) using direct `httpx` requests, the validation/evaluation/revision orchestration pipeline (`pipeline.py`), the FastAPI HTTP integration (`app.py`) with `POST /research`, `GET /health`, and dashboard serving, the plain HTML/CSS/JavaScript dashboard frontend (`web/index.html`), and their tests. `GET /` serves the dashboard from `web/index.html`; if that file is missing from a deployment, the route returns the documented HTTP 404 response.
+The current repository implements the Tiffin search engine integrated from `agent-search-engine`, an in-process evidence-retrieval layer (`research.py`), an OpenRouter-backed summarization and evaluation module (`agents.py`) using direct `httpx` requests, the validation/evaluation/revision orchestration pipeline (`pipeline.py`), safe per-stage metrics and response diagnostics (`metrics.py`), the FastAPI HTTP integration (`app.py`) with `POST /research`, `GET /health`, and dashboard serving, the plain HTML/CSS/JavaScript dashboard frontend (`web/index.html`), and their tests. `GET /` serves the dashboard from `web/index.html`; if that file is missing from a deployment, the route returns the documented HTTP 404 response.
 
 ## Current implementation status
 
@@ -17,10 +17,11 @@ The current repository implements the Tiffin search engine integrated from `agen
 | Manual engine helper | Implemented | `ask.py` |
 | In-process evidence retrieval (new in `research-agent`) | Implemented | `research.py` |
 | OpenRouter summarization/evaluation module (new in `research-agent`) | Implemented | `agents.py` (via `httpx`) |
-| Tiffin engine, evidence, agent, pipeline, app, and dashboard tests | Implemented | `tests/test_engine.py`, `tests/test_research.py`, `tests/test_agents.py`, `tests/test_pipeline.py`, `tests/test_app.py`, `tests/test_dashboard.py` |
 | Research pipeline with validation and revisions | Implemented | `pipeline.py` |
+| Safe stage metrics and response diagnostics | Implemented | `metrics.py` |
 | `POST /research`, `GET /health`, dashboard route | Implemented | `app.py` |
 | Web dashboard | Implemented | `web/index.html` (plain HTML/CSS/JavaScript; served at `GET /`) |
+| Tiffin engine, evidence, agent, pipeline, app, metrics, and dashboard tests | Implemented | `tests/test_engine.py`, `tests/test_research.py`, `tests/test_agents.py`, `tests/test_pipeline.py`, `tests/test_app.py`, `tests/test_metrics.py`, `tests/test_dashboard.py` |
 
 ### Implemented features
 
@@ -29,10 +30,12 @@ The current repository implements the Tiffin search engine integrated from `agen
 - `research.py` calls the existing `server.do_find`, `server.do_inspect`, and `server.do_open` functions in-process and returns defensive, normalized evidence items.
 - `research.py` applies independent per-call timeouts, skips failed pages/slices, deduplicates warnings, and bounds extra `/open` attempts with a global budget.
 - `agents.py` provides OpenRouter-backed `summarize(topic, evidence, feedback=None)` and `evaluate(topic, evidence, report)` via direct HTTPS calls using the existing `httpx` dependency (`https://openrouter.ai/api/v1/chat/completions`, no OpenAI SDK or native `jiter` DLL). It uses structured JSON output (`response_format={"type": "json_object"}`), strict report/citation validation, JSON-delimited untrusted evidence, explicit prompt-injection instructions, environment-based configuration (`OPENROUTER_API_KEY`, `OPENROUTER_MODEL` defaulting to `openrouter/free`), and predictable exception/result contracts. `evaluate()` requires per-key-point structured checks with supporting evidence IDs and exact quotations from cited evidence text; Python validates the anchors and derives `approved`/`needs_revision`/`failed` rather than trusting an aggregate model verdict. Exact quote matching is an anchor check, not a proof of semantic entailment.
-- The `httpx` OpenRouter client uses a 55-second request timeout, `HTTPTransport(retries=0)` (automatic retries disabled), and `follow_redirects=False`; pipeline-level feedback revisions are separate and limited to two after the initial report.
+- The `httpx` OpenRouter client uses a 55-second total request deadline (a watchdog closes the client at the deadline, so a slow or trickling response cannot outlive it), 55-second per-phase `httpx` timeouts, `HTTPTransport(retries=0)` (automatic retries disabled), and `follow_redirects=False`; pipeline-level feedback revisions are separate and limited to two after the initial report, with at most one timeout-triggered retry (a second timeout ends the request as `failed` with the revisions actually performed, and never approves). Token-limit HTTP 200 responses with `finish_reason=length` whose content is empty/non-string or non-empty but not valid JSON get their own bounded retry (`MAX_LENGTH_RETRIES = 1`): the identical stage call is repeated once without consuming a revision, and a second such response ends the request as `failed` with the revisions actually performed; invalid JSON with any other `finish_reason` keeps the ordinary revision budget.
 - `pipeline.py` provides `run_pipeline(topic)` with injectable research/summarize/evaluate stages. It calls `research.py`, returns `no_evidence` without any OpenRouter call when no usable evidence exists, programmatically validates and sanitizes summary reports (retaining valid key points, rejecting unknown/mixed evidence IDs, and recording a limitation for rejected points), calls `agents.evaluate()` only for valid reports, and allows at most two revisions (three summarization attempts) with explicit validation/evaluator/error feedback. Its response has exactly `status`, `topic`, `report`, `evidence`, and `evaluation`.
+- One request-local absolute total deadline (`TOTAL_JOB_DEADLINE = 240.0` seconds by default; `total_deadline` keyword, `None` disables) spans retrieval through revisions and technical retries. It is propagated unchanged into `research.research(deadline_at=...)`, remaining budget is checked before every operation, and effective timeouts are capped at the remaining budget. Expiry returns terminal `failed` (never `approved` or `no_evidence`) with validated partial evidence, the current attempt's sanitized report or `null`, accurate revisions, and explicit sanitized feedback; it does not consume timeout/length retry budgets. Ordinary stage timeouts, provider timeouts, and operation-raised `TimeoutError` remain distinct. External `asyncio.CancelledError` always propagates and records no deadline metrics. The deadline is logical, not a hard wall-clock guarantee: cancellation-resistant coroutines and synchronous worker threads are not forcibly killed.
 - `app.py` reuses the existing Tiffin FastAPI `app` from `server.py` (keeping `/find`, `/inspect`, and `/open` unchanged), wraps its lifespan for reliable fetcher initialization/cleanup, exposes `GET /health` and `POST /research` (delegating to `pipeline.run_pipeline()` with trimmed-topic validation and exact error envelopes), serves `web/index.html` at `GET /` (returning the documented 404 only if the file is missing), and binds Uvicorn to `127.0.0.1` only.
 - `web/index.html` is a responsive plain HTML/CSS/JavaScript dashboard served at `GET /`. It submits research questions to `POST /research`, shows a loading state while a request is running, and renders approved, failed, and no-evidence outcomes. It displays the report, key points with evidence citations, evidence metadata/text/warnings, limitations, and evaluation status/feedback/revision count. All dynamic API content is rendered with `textContent` and DOM creation methods; only validated HTTP/HTTPS URLs become clickable links; browser storage is not used; and no frontend framework, build step, CDN, or external asset is required.
+- `metrics.py` records safe performance instrumentation: one JSON line per stage (Tiffin `find`/`inspect`/`open`/`research`, OpenRouter request duration, provider request id, sanitized serving model id, normalized `finish_reason`, and the response-diagnostic category on failure, `summarize`, `evaluate`, `revision`, and the whole `pipeline` request) with only whitelisted, bounded fields - never API keys, environment values, topics, prompts, feedback, URLs, titles, report content, or model responses. Pipeline records also carry `deadline_exhausted`, bounded `deadline_budget_ms`, and on exhaustion `deadline_exhaustion_stage` and bounded `remaining_budget_ms`. Response diagnostics (failure category, serving model, finish reason) are used internally for the bounded token-limit length retry and recorded in logs; they never appear in API responses or the dashboard. `app.main()` installs the handlers (stderr plus the gitignored `logs/metrics.jsonl`); automated tests capture records with `caplog` and write no files.
 - `ask.py` provides a manual way to exercise the engine against a running server.
 - Automated tests use local servers, `httpx.MockTransport`, fakes, and a fake DOM/fetch harness rather than external network services; agent, pipeline, app, and dashboard tests need no API key or network.
 
@@ -67,30 +70,27 @@ Attribution is not a license grant. No licensing permissions are asserted here, 
 
 ## Architecture overview
 
-```text
-Client / ask.py
-      |
-      v
-FastAPI server (server.py)  -->  Tiffin search/read/extract engine
-  POST /find                      find.py, fetch.py, extract.py, sources.py
-  POST /inspect
-  POST /open
+```mermaid
+flowchart TD
+    Client["Client: ask.py or browser"]
+    Client -->|"POST /find, POST /inspect, POST /open"| Server["server.py<br/>FastAPI app, integrated unchanged<br/>lifespan creates app.state.fetcher"]
+    Server --> Engine["Tiffin search/read/extract engine<br/>find.py, fetch.py, extract.py, sources.py"]
 
-research.py  -- in-process calls -->  server.do_find / do_inspect / do_open
-      |
-      v
-Normalized evidence items: id, url, title, date, trust, warnings, text
+    App["app.py<br/>reuses server.app and its lifespan"]
+    App -.->|"same FastAPI application"| Server
+    App -->|"POST /research"| Pipe["pipeline.run_pipeline with trimmed topic"]
+    App -->|"GET /health"| Health["status: ok"]
+    App -->|"GET /"| Dash["web/index.html dashboard<br/>404 only if the file is missing"]
 
-pipeline.py (implemented)
-  research.py --> defensive evidence
-  agents.summarize(topic, evidence, feedback=None)  -->  validated/sanitized report
-  agents.evaluate(topic, evidence, report)  -->  Python-derived verdict
-  revision loop: at most two revisions after the initial report
+    Pipe --> Research["research.py<br/>in-process calls to server.do_find, do_inspect, do_open"]
+    Research --> Server
+    Research --> Evidence["Normalized evidence items<br/>id, url, title, date, trust, warnings, text"]
+    Evidence --> Pipe
 
-app.py (implemented; reuses server.app and its lifespan)
-  POST /research --> pipeline.run_pipeline(trimmed topic)
-  GET /health    --> {"status": "ok"}
-  GET /          --> web/index.html (implemented dashboard; 404 only if file missing)
+    Pipe --> Sum["agents.summarize(topic, evidence, feedback)<br/>validated and sanitized report"]
+    Pipe --> Eval["agents.evaluate(topic, evidence, report)<br/>Python-derived verdict"]
+    Sum --> Rev["revision loop<br/>at most two revisions after the initial report<br/>timeouts and length-truncated responses: one retry each, then terminal failed<br/>one total deadline: expiry -> terminal failed, never approved/no_evidence"]
+    Rev --> Sum
 ```
 
 See [docs/architecture.md](docs/architecture.md) for component details and data flow.
@@ -106,6 +106,7 @@ This section is the shortest complete path from a fresh clone to a working brows
 - Internet access for live search, page retrieval, and OpenRouter model calls.
 - A Tavily API key for Tavily-backed search (`TAVILY_API_KEY`).
 - An OpenRouter account and API key (`OPENROUTER_API_KEY`). Create an account at `https://openrouter.ai/`, generate a key in your API Keys settings, and keep it private. `OPENROUTER_MODEL` defaults to `openrouter/free` when unset.
+- Playwright's Chromium browser only if JavaScript-rendered pages need to be rendered; the repository does not install browser binaries automatically (command below).
 
 ### Clone and enter the project
 
@@ -121,7 +122,7 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-Without activating the environment, use its Python executable directly:
+On macOS/Linux, use `source .venv/bin/activate` instead. Without activating the environment, use its Python executable directly:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -133,6 +134,14 @@ Without activating the environment, use its Python executable directly:
 python -m pip install -r requirements.txt
 python -m pip check
 ```
+
+If you need Chromium for pages that require a real browser:
+
+```powershell
+.\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+This browser installation is a Playwright setup step and is not automated by the repository.
 
 ### Configure environment variables
 
@@ -176,51 +185,6 @@ Expected behaviour: a loading state appears while research runs; the final view 
 ### Stop the application
 
 Press `Ctrl+C` in the terminal running Uvicorn. The application's lifespan cleanup closes the shared Tiffin fetcher.
-
-## Prerequisites
-
-- Python 3.14 (the recorded development environment is Python 3.14.3).
-- Internet access when running live searches and fetching pages.
-- A Tavily API key for Tavily web search (`TAVILY_API_KEY`).
-- Playwright's Chromium browser if JavaScript-rendered pages need to be rendered. The repository does not install browser binaries automatically.
-- For `agents.py` and `pipeline.py` report generation/evaluation: an OpenRouter API key (`OPENROUTER_API_KEY`) and optional `OPENROUTER_MODEL` (default `openrouter/free`). Automated tests do not need them.
-
-## Installation and virtual environment setup
-
-Run commands from the project root.
-
-Create and activate a virtual environment if one does not already exist:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m pip check
-Copy-Item .env.example .env
-notepad .env
-```
-
-Replace the key placeholders in `.env` with your own values; do not commit that file. `TAVILY_API_KEY` enables Tavily-backed searches. `OPENROUTER_API_KEY` is required for live report generation and evaluation; `OPENROUTER_MODEL` defaults to `openrouter/free`. No separate provider SDK is required—`agents.py` uses `httpx` directly.
-
-On macOS/Linux, use the corresponding activation command:
-
-```bash
-source .venv/bin/activate
-```
-
-Install the Python dependencies:
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-If you need Chromium for pages that require a real browser:
-
-```powershell
-.\.venv\Scripts\python.exe -m playwright install chromium
-```
-
-This browser installation command is a Playwright setup step and is not automated by the repository.
 
 ## Environment configuration
 
@@ -315,27 +279,39 @@ Run only the FastAPI integration tests:
 .\.venv\Scripts\python.exe -m pytest tests\test_app.py -q
 ```
 
+Run only the metrics tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_metrics.py -q
+```
+
 Run only the dashboard tests:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests\test_dashboard.py -q
 ```
 
-Current verified results:
+Current verified results (collected counts, verified with `pytest --collect-only -q`):
 
-- Complete suite: **662 passed** (287 Tiffin engine tests, 62 evidence-retrieval tests, 180 OpenRouter-agent tests, 89 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests).
-- `tests\test_research.py`: **62 passed**.
-- `tests\test_agents.py`: **180 passed**.
-- `tests\test_pipeline.py`: **89 passed**.
+- Complete suite: **792 passed** (287 Tiffin engine tests, 75 evidence-retrieval tests, 227 OpenRouter-agent tests, 152 pipeline tests, 30 FastAPI integration tests, 7 metrics tests, and 14 dashboard tests).
+- `tests\test_engine.py`: **287 passed**.
+- `tests\test_research.py`: **75 passed**.
+- `tests\test_agents.py`: **227 passed**.
+- `tests\test_pipeline.py`: **152 passed**.
 - `tests\test_app.py`: **30 passed**.
+- `tests\test_metrics.py`: **7 passed**.
 - `tests\test_dashboard.py`: **14 passed**.
 - The complete suite runs without warnings; FastAPI/Starlette's `TestClient` uses the declared `httpx2` package instead of the deprecated `httpx` fallback.
 
-Tests do not call external network services. The evidence tests inject fake Tiffin functions, the agent tests use real `httpx.Client` backed by `httpx.MockTransport`, the pipeline tests inject fake research/summarize/evaluate stages (plus `httpx.MockTransport` for end-to-end partial sanitization), the app tests inject fake pipeline stages and a fake Tiffin fetcher/warm-up, the dashboard tests execute the inline page script in Node.js's built-in `vm` module against a fake DOM and fake `fetch`, and the engine tests use local loopback servers and a FastAPI test client. Dashboard behavior tests require `node` on `PATH` and are skipped otherwise; no npm packages are used.
+Tests do not call external network services. The evidence tests inject fake Tiffin functions, the agent tests use real `httpx.Client` backed by `httpx.MockTransport`, the pipeline tests inject fake research/summarize/evaluate stages (plus `httpx.MockTransport` for end-to-end partial sanitization and token-limit retries), the app tests inject fake pipeline stages and a fake Tiffin fetcher/warm-up, the dashboard tests execute the inline page script in Node.js's built-in `vm` module against a fake DOM and fake `fetch`, and the engine tests use local loopback servers and a FastAPI test client. Dashboard behavior tests require `node` on `PATH` and are skipped otherwise; no npm packages are used.
 
 ### Live integration check status
 
-A prior live check on the earlier Groq backend (Step 6E) succeeded once for a PEP 8 query with a single 35-character passage. Live end-to-end verification against the new direct-`httpx` OpenRouter integration has **not** yet been run and awaits user execution.
+- A prior live check on the earlier Groq backend (Step 6E) succeeded once for a PEP 8 query with a single 35-character passage. One request is not evidence of broad retrieval quality.
+- One live end-to-end run against the direct-`httpx` OpenRouter integration has been executed. It retrieved 4 evidence items and ended `failed` after three summarizer/evaluator responses that came back as HTTP 200 but could not be parsed as usable reports (about 174.6 s total). The causes were addressed with a hard 55-second request deadline, a single timeout-triggered retry policy, and structured response diagnostics: `logs/metrics.jsonl` now records the failure category, serving model id, and `finish_reason` for every OpenRouter request, which is how future failures can be diagnosed.
+- A second live run on 2026-12-31 retrieved 5 evidence items in about 10 s but ended `failed` after three HTTP 200 empty-content `finish_reason=length` responses from routed free models (two evaluator calls, then one summarizer call), burning both revisions on evaluator errors. This motivated the separate length retry policy (`MAX_LENGTH_RETRIES = 1`) documented above.
+- A subsequent live run showed the same truncation in non-empty form: an empty-content `finish_reason=length` summarizer response consumed the technical retry, then a retried truncated-JSON response with `finish_reason=length` was treated as an ordinary summarizer error and consumed a semantic revision. The length retry now covers both empty/non-string content and invalid JSON with `finish_reason=length`.
+- No successful end-to-end `approved` run on OpenRouter has been recorded yet. Further live verification awaits user execution; automated tests cover the integration with mocked HTTP only.
 
 ## API endpoints
 
@@ -377,6 +353,7 @@ research-agent/
 |-- AGENTS.md                  # Authoritative implementation specification
 |-- README.md                  # Project overview (this file)
 |-- CHANGELOG.md               # Project baseline and change record
+|-- ROADMAP.md                 # Ten-phase development roadmap (implemented vs planned)
 |-- requirements.txt           # Current engine/test dependencies
 |-- .env.example               # Example environment placeholders
 |-- .gitignore                 # Ignores .env, venv, caches, logs, models
@@ -387,8 +364,10 @@ research-agent/
 |-- extract.py                 # Tiffin HTML/PDF/text extraction (integrated unchanged)
 |-- sources.py                 # Tiffin primary-source connectors (integrated unchanged)
 |-- research.py                # In-process evidence retrieval (new in research-agent)
+|-- deadline.py                # Internal total-pipeline-deadline primitives (new)
 |-- pipeline.py                # Validation, evaluation, revision loop (new in research-agent)
 |-- agents.py                  # OpenRouter summarize/evaluate module via httpx (new)
+|-- metrics.py                 # Safe per-stage metrics with field allowlisting (new)
 |-- app.py                     # Integrated FastAPI app: /research, /health, dashboard route (new)
 |-- web/
 |   `-- index.html             # Plain HTML/CSS/JavaScript research dashboard (new)
@@ -396,7 +375,8 @@ research-agent/
 |   |-- architecture.md        # Architecture and design decisions
 |   |-- api.md                 # Implemented API reference
 |   |-- development.md         # Setup, testing, and contribution workflow
-|   `-- security-and-privacy.md # Security and privacy guidance
+|   |-- security-and-privacy.md # Security and privacy guidance
+|   `-- analytics-and-dashboard.md # Current observability vs planned analytics
 `-- tests/
     |-- conftest.py            # Test path and ALLOW_PRIVATE setup
     |-- dashboard_harness.js   # Node.js fake DOM/fetch harness for dashboard tests
@@ -406,6 +386,7 @@ research-agent/
     |-- test_agents.py         # Mocked OpenRouter summarize/evaluate tests (new)
     |-- test_pipeline.py       # Mocked pipeline revision-loop tests (new)
     |-- test_app.py            # Mocked FastAPI integration/lifespan tests (new)
+    |-- test_metrics.py        # Metrics allowlist/privacy tests (new)
     `-- test_dashboard.py      # Dashboard behavior/security tests (new)
 ```
 
@@ -421,7 +402,7 @@ Local runtime artifacts such as `.venv/`, `.env`, `.cache/`, `.models/`, `logs/`
 - The dashboard displays only the current request's results in memory: it does not persist searches across reloads, cancel an in-flight request, or provide authentication (the app is local-only).
 - Unexpected exceptions from in-process Tiffin calls are currently treated as skipped calls; if they leave no usable evidence, the response is `no_evidence`, which does not distinguish an internal failure from a genuinely empty search.
 - Free OpenRouter models (`openrouter/free`) are **not unlimited**: they are rate-limited, may experience intermittent upstream errors or latency spikes, and some upstream models may not support `response_format={"type": "json_object"}`. This app never falls back to paid models automatically.
-- A timed-out or cancelled `asyncio.to_thread()` call cannot forcibly stop its already-running synchronous worker thread.
+- A timed-out, deadline-exhausted, or cancelled `asyncio.to_thread()` call cannot forcibly stop its already-running synchronous worker thread. The total pipeline deadline is logical: cancellation-resistant coroutines and synchronous workers may outlive the pipeline await, so no hard wall-clock return is guaranteed.
 - Prompt-injection instructions and JSON-delimited evidence reduce risk but cannot eliminate prompt injection; code-level validation remains authoritative.
 - Evaluator approval requires Python-validated per-key-point evidence anchors (supporting IDs from the point's citations and exact quotes present in those evidence texts), but exact quote matching does not mathematically prove semantic entailment; semantic judgement remains LLM-assisted.
 - Live searches require network access and `TAVILY_API_KEY` for Tavily-based web results.
@@ -429,6 +410,10 @@ Local runtime artifacts such as `.venv/`, `.env`, `.cache/`, `.models/`, `logs/`
 - The Tiffin engine's extraction can remove suspected prompt-injection passages and report warnings; warnings are informational and do not make a page trustworthy.
 - Request logs and caches are local files and can contain fetched content and request details. See [docs/security-and-privacy.md](docs/security-and-privacy.md).
 - The application is intended for local use on `127.0.0.1`; it is not hardened for public exposure.
+
+### Roadmap
+
+Future work is planned in ten phases — observability (completed), persistent analytics, provider abstraction, a model capability registry, dynamic token management, performance-aware model selection, intelligent failure recovery, resource and cost management, adaptive optimisation and benchmarking, and production readiness. See [ROADMAP.md](ROADMAP.md) for objectives, dependencies, and acceptance criteria per phase, and [docs/analytics-and-dashboard.md](docs/analytics-and-dashboard.md) for exactly what exists today versus what is planned. No planned phase is implemented unless its status says Completed.
 
 ## Security and privacy notes
 
@@ -444,9 +429,11 @@ Read the full guidance in [docs/security-and-privacy.md](docs/security-and-priva
 
 ## Related documentation
 
-- [docs/architecture.md](docs/architecture.md) — components, evidence flow, lifespan requirements, and pipeline orchestration
-- [docs/api.md](docs/api.md) — implemented Tiffin, `/research`, and `/health` endpoint contracts
+- [ROADMAP.md](ROADMAP.md) — ten-phase development roadmap with implemented-versus-planned status
+- [docs/architecture.md](docs/architecture.md) — components, request lifecycle, lifespan requirements, and pipeline orchestration
+- [docs/api.md](docs/api.md) — implemented Tiffin, `/research`, `/health`, and dashboard endpoint contracts
 - [docs/development.md](docs/development.md) — setup, testing strategy, and engine-preservation workflow
 - [docs/security-and-privacy.md](docs/security-and-privacy.md) — secrets, untrusted content, prompt injection, and OpenRouter transmission
-- [CHANGELOG.md](CHANGELOG.md) — baseline, completed evidence retrieval, agent module, pipeline, HTTP integration, dashboard, and OpenRouter migration record
+- [docs/analytics-and-dashboard.md](docs/analytics-and-dashboard.md) — current metrics/observability versus planned SQLite analytics and dashboard views
+- [CHANGELOG.md](CHANGELOG.md) — baseline, completed evidence retrieval, agent module, pipeline, HTTP integration, dashboard, OpenRouter migration, timeout/diagnostics/reliability work, total-deadline work, and documentation record
 - [AGENTS.md](AGENTS.md) — authoritative implementation specification

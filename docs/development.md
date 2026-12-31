@@ -43,7 +43,7 @@ Current direct dependencies in `requirements.txt`:
 - `python-dateutil`
 - `pytest`
 
-`httpx2==2.18.4` is declared for FastAPI/Starlette's `TestClient`, avoiding its deprecated `httpx` fallback. `agents.py` uses the existing `httpx[http2]` dependency directly against OpenRouter's HTTPS endpoint (`https://openrouter.ai/api/v1/chat/completions`), avoiding the OpenAI SDK's native `jiter` DLL (which is blocked by Windows Application Control in the local environment). The `httpx` client request timeout is 55 seconds with `HTTPTransport(retries=0)` and `follow_redirects=False`; pipeline orchestration owns the separate 60-second stage waits and at most two revisions after the initial report. Automated tests use `httpx.MockTransport` and do not need an API key or network access.
+`httpx2==2.18.4` is declared for FastAPI/Starlette's `TestClient`, avoiding its deprecated `httpx` fallback. `agents.py` uses the existing `httpx[http2]` dependency directly against OpenRouter's HTTPS endpoint (`https://openrouter.ai/api/v1/chat/completions`), avoiding the OpenAI SDK's native `jiter` DLL (which is blocked by Windows Application Control in the local environment). The `httpx` client enforces a 55-second total request deadline (a watchdog closes the client at the deadline so a trickling response cannot outlive it) alongside 55-second per-phase timeouts, `HTTPTransport(retries=0)`, and `follow_redirects=False`; pipeline orchestration owns the separate 60-second stage waits (now a safety net), at most two revisions after the initial report, at most one timeout-triggered retry per request (`MAX_TIMEOUT_RETRIES = 1`; a second timeout returns `failed` with the revisions actually performed), and at most one token-limit `finish_reason="length"` retry per request (`MAX_LENGTH_RETRIES = 1`; empty/non-string content or invalid JSON; one identical same-stage retry without consuming a revision, then a second such response returns `failed` with the revisions actually performed). One request-local absolute total deadline (`TOTAL_JOB_DEADLINE = 240.0` s default; `total_deadline` keyword, `None` disables) starts at `run_pipeline()` entry and spans retrieval, summarization, evaluation, revisions, and technical retries; remaining budget is checked before every operation, operation timeouts are capped at it, and expiry returns terminal `failed` with validated partial evidence and current report (or `null`), never `approved` or `no_evidence`, without consuming retry budgets. The deadline is logical: cancellation-resistant coroutines and synchronous `asyncio.to_thread()` workers may outlive the pipeline await and are never forcibly killed. Output and prompt sizes are bounded by `SUMMARIZE_MAX_TOKENS`/`EVALUATE_MAX_TOKENS` and `EVIDENCE_TEXT_LIMIT` (validation still checks quotes against the full evidence text). Stage durations, provider request ids, the sanitized serving model id, the normalized `finish_reason`, response-diagnostic categories, the request-scoped `correlation_id`, the bounded `technical_retries` counter, and bounded deadline fields (`deadline_exhausted`, `deadline_budget_ms`, and on exhaustion `deadline_exhaustion_stage`/`remaining_budget_ms`) are recorded through `metrics.py` to stderr and `logs/metrics.jsonl` when started with `app.main()`, using only whitelisted fields. Automated tests use `httpx.MockTransport` and do not need an API key or network access.
 
 For pages that need JavaScript rendering, Playwright also needs a browser binary:
 
@@ -140,6 +140,12 @@ Run only the FastAPI integration tests:
 .\.venv\Scripts\python.exe -m pytest tests\test_app.py -q
 ```
 
+Run only the metrics tests:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests\test_metrics.py -q
+```
+
 Run only the dashboard tests:
 
 ```powershell
@@ -154,21 +160,23 @@ Collect test names without running:
 
 The dashboard behavior tests execute the inline script from `web/index.html` with Node.js's built-in `vm` module and a fake DOM/fetch harness (`tests/dashboard_harness.js`). They require `node` on `PATH` and are skipped if Node.js is unavailable. No npm install or extra package is needed.
 
-Current verified counts:
+Current verified counts (collected counts, verified with `pytest --collect-only -q`):
 
-- Complete suite: **662 passed**.
-- Collected tests: 662 total, consisting of 287 integrated Tiffin engine tests, 62 `research-agent` evidence-retrieval tests, 180 OpenRouter-agent tests, 89 pipeline tests, 30 FastAPI integration tests, and 14 dashboard tests.
-- `tests/test_research.py`: 62 passed.
-- `tests/test_agents.py`: 180 passed.
-- `tests/test_pipeline.py`: 89 passed.
+- Complete suite: **792 passed**.
+- Collected tests: 792 total, consisting of 287 integrated Tiffin engine tests, 75 `research-agent` evidence-retrieval tests, 227 OpenRouter-agent tests, 152 pipeline tests, 30 FastAPI integration tests, 7 metrics tests, and 14 dashboard tests.
+- `tests/test_engine.py`: 287 passed.
+- `tests/test_research.py`: 75 passed.
+- `tests/test_agents.py`: 227 passed.
+- `tests/test_pipeline.py`: 152 passed.
 - `tests/test_app.py`: 30 passed.
+- `tests/test_metrics.py`: 7 passed.
 - `tests/test_dashboard.py`: 14 passed.
 
 The complete suite runs without warnings. FastAPI/Starlette's `TestClient` uses the declared and installed `httpx2` package instead of the deprecated `httpx` fallback.
 
 ### Live integration check status
 
-A prior live check on the earlier Groq backend (Step 6E) completed one PEP 8 request with one 35-character passage. Live end-to-end verification against the direct-`httpx` OpenRouter backend awaits user execution.
+A prior live check on the earlier Groq backend (Step 6E) completed one PEP 8 request with one 35-character passage. One live run has since been executed against the direct-`httpx` OpenRouter backend; it retrieved 4 evidence items and ended `failed` on three unusable HTTP 200 model responses (about 174.6 s), which motivated the 55-second total deadline, the single timeout-retry policy, and the structured response diagnostics now written to `logs/metrics.jsonl`. A second live run retrieved 5 evidence items in about 10 s but ended `failed` on three HTTP 200 empty-content `finish_reason=length` responses from routed free models (two evaluator calls and one summarizer call), which motivated the separate `MAX_LENGTH_RETRIES = 1` length retry policy. A subsequent live run showed the same truncation in non-empty form: a retried truncated-JSON response with `finish_reason=length` was treated as an ordinary summarizer error and consumed a semantic revision, so the retry classification now also covers `content_not_json` when `finish_reason=length`. No successful live `approved` run on OpenRouter is recorded yet; automated tests use `httpx.MockTransport` and need no key or network.
 
 ## Testing strategy
 
@@ -185,6 +193,7 @@ A prior live check on the earlier Groq backend (Step 6E) completed one PEP 8 req
 - An autouse fixture patches `fetch.Fetcher.get` and `server.do_find`/`do_inspect`/`do_open` to raise if an accidental real engine call occurs.
 - Cover successful multi-page flow, documented request fields, date fallback and warning deduplication, malformed replies, raised `Fail`/`Blocked`/timeouts, missing/duplicate slices, page/outline ordering, deterministic IDs, lifespan usage, and timeout configuration.
 - Cover the corrected `/open` budget: every extra attempt counts even when the call fails or times out, while the first valid slice of each inspected page is still attempted.
+- Cover total-deadline propagation (`deadline_at`): no operation starts after expiry, timeouts are capped at remaining budget, deadline exhaustion before/during find, inspect, and open raises the internal signal with validated partial evidence and deterministic IDs, operation-raised `TimeoutError` and ordinary timeouts stay ordinary while the deadline is active, and external cancellation propagates without deadline metrics.
 
 ### OpenRouter-agent tests (`tests/test_agents.py`)
 
@@ -197,13 +206,20 @@ A prior live check on the earlier Groq backend (Step 6E) completed one PEP 8 req
 
 - Use fully mocked asynchronous research and synchronous (or asynchronous) summarize/evaluate stages; no real Tiffin calls, OpenRouter HTTP requests, or network.
 - An autouse fixture patches `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, and `agents.http_client_factory` to raise if an accidental real call occurs.
-- Cover successful first-pass approval, no-evidence with zero model calls, one and two revisions then approval, exhausted revision budget (three attempts maximum), evaluator `needs_revision`/`failed`/malformed/error handling, recoverable programmatic validation and summarizer/evaluator errors with explicit feedback propagation, all-unsupported key points never approved, partial key-point rejection retaining valid points plus a limitation, zero valid key points producing a `null` sanitized report and terminal `failed` when final, sanitized OpenRouter error messages with no secret leakage or stale Groq wording, unknown report field stripping, exact response shape, call-time default resolution, topic validation, non-blocking off-loop execution of sync stages, direct awaiting of async stages, stage wait timeouts, and `asyncio.CancelledError` propagation without waiting for blocked worker threads.
+- Cover successful first-pass approval, no-evidence with zero model calls, one and two revisions then approval, exhausted revision budget (three attempts maximum), evaluator `needs_revision`/`failed`/malformed/error handling, recoverable programmatic validation and summarizer/evaluator errors with explicit feedback propagation, all-unsupported key points never approved, partial key-point rejection retaining valid points plus a limitation, zero valid key points producing a `null` sanitized report and terminal `failed` when final, sanitized OpenRouter error messages with no secret leakage or stale Groq wording, unknown report field stripping, exact response shape, call-time default resolution, topic validation, non-blocking off-loop execution of sync stages, direct awaiting of async stages, stage wait timeouts, `asyncio.CancelledError` propagation without waiting for blocked worker threads, the shared one-timeout-retry policy, and the separate one-time `finish_reason=length` retry policy (empty/non-string content or invalid JSON; same-stage retry without a revision, shared across stages, independent of timeouts, terminal on the second occurrence, full budget for other invalid responses including invalid JSON with stop/unknown finish reasons, and end-to-end `httpx.MockTransport` retry flows for both content shapes).
+- Cover the Phase 2B total deadline: expiry before retrieval and during find/inspect/open/summarize/evaluate; `failed` (never `no_evidence`/`approved`) with exact response shape, partial validated evidence, current sanitized report or `null`, and accurate revisions; no retry or revision after expiry and no timeout/length retry-budget consumption; provider/ordinary/operation-raised timeout classification; external `CancelledError` during research, after the clock passed the deadline, and during deadline cleanup; cancellation-resistant async work discarded; concurrent request isolation; same absolute deadline passed to research; single bounded content-free deadline metrics record; normal approvals recording `deadline_exhausted=False`; and logical-deadline sync worker threads not being killed.
 
 ### FastAPI integration tests (`tests/test_app.py`)
 
 - Use FastAPI's `TestClient` with a fake Tiffin `Fetcher`/warm-up (entered through the wrapped lifespan) and mocked `pipeline.run_pipeline`; no real Tiffin, OpenRouter, or network call occurs.
 - An autouse fixture guards `fetch.Fetcher.get`, `server.do_find`/`do_inspect`/`do_open`, `agents.http_client_factory`, and `pipeline.run_pipeline` against accidental real calls.
 - Cover route reuse/no duplicates, `/health` response and environment secrecy, `/research` trimming and unchanged pipeline responses for approved/failed/no_evidence, exact HTTP 400 malformed/invalid-topic envelopes, sanitized HTTP 500 pipeline exceptions, `GET /` serving both a temporary HTML fixture via monkeypatched `WEB_INDEX` and the bundled `web/index.html` without leaking environment values, missing dashboard 404 with exact error envelope, unchanged `/find` delegation/error envelope, lifespan fetcher init/close, cleanup on body/startup/shutdown errors, and loopback-only binding in `main()`.
+
+### Metrics tests (`tests/test_metrics.py`)
+
+- Pure unit tests of `metrics.py`: no network, no files, no API key.
+- Cover the field allowlist (unknown fields such as `topic`, `prompt`, `api_key`, or `evidence` are dropped), text bounds and control-character stripping, invalid/out-of-range values being dropped instead of raised, `record()` never raising when the logger fails, and records with an invalid stage emitting nothing.
+- Assert that serialized records never contain key material, topics, prompts, report content, or evidence text.
 
 ### Dashboard tests (`tests/test_dashboard.py`)
 
@@ -235,13 +251,15 @@ Keep the flat layout and do not move engine files.
 | `research.py` | New in `research-agent` | In-process evidence retrieval and normalization. |
 | `agents.py` | New in `research-agent` | OpenRouter summarization and semantic evaluation via `httpx`, with validation, prompt safeguards, and predictable errors, independently implementing behaviour inspired by `agent-pipeline`. |
 | `pipeline.py` | New in `research-agent` | Validation, sanitization, evaluation, revisions, and terminal response construction with injectable stages. |
-| `app.py` | New in `research-agent` | Reuses the Tiffin FastAPI app, wraps lifespan cleanup, adds `/research`, `/health`, and project-relative dashboard serving from `web/index.html` (404 only if missing), and runs on `127.0.0.1` only. |
+| `metrics.py` | New in `research-agent` | Allowlisted, bounded per-stage metrics emitted on the `research_agent.metrics` logger; never records keys, topics, prompts, evidence, or model output. |
+| `app.py` | New in `research-agent` | Reuses the Tiffin FastAPI app, wraps lifespan cleanup, adds `/research`, `/health`, and project-relative dashboard serving from `web/index.html` (404 only if missing), installs metrics handlers, and runs on `127.0.0.1` only. |
 | `web/index.html` | New in `research-agent` | Self-contained plain HTML/CSS/JavaScript dashboard served at `GET /`: submits research topics, handles loading/errors/retries, renders approved/failed/no-evidence results with `textContent`/DOM nodes, validates HTTP(S) links, and uses no browser storage or external assets. |
 | `tests/test_engine.py` | Integrated Tiffin engine tests — preserve unchanged | Baseline Tiffin engine coverage. |
 | `tests/test_research.py` | New in `research-agent` | Dedicated fake-based evidence retrieval coverage. |
 | `tests/test_agents.py` | New in `research-agent` | Mocked OpenRouter summarize/evaluate tests (`httpx.MockTransport`) with no network or real API key. |
 | `tests/test_pipeline.py` | New in `research-agent` | Mocked research/summarize/evaluate pipeline tests with no network or real API key. |
 | `tests/test_app.py` | New in `research-agent` | Mocked FastAPI route/lifespan/dashboard-serving tests with no network or real API key. |
+| `tests/test_metrics.py` | New in `research-agent` | Metrics allowlist, bounds, and never-raise tests; no network, files, or API key. |
 | `tests/test_dashboard.py` | New in `research-agent` | Network-free dashboard behavior/security tests using Node.js's built-in `vm` and a fake DOM/fetch harness. |
 | `tests/dashboard_harness.js` | New in `research-agent` | Minimal fake DOM/fetch scenario harness for `tests/test_dashboard.py`; no npm dependencies. |
 
@@ -286,33 +304,14 @@ When editing documentation:
 - [architecture.md](architecture.md)
 - [api.md](api.md)
 - [security-and-privacy.md](security-and-privacy.md)
+- [analytics-and-dashboard.md](analytics-and-dashboard.md)
+- [../ROADMAP.md](../ROADMAP.md)
 - [AGENTS.md](../AGENTS.md)
 
 
 ## Local Application and Frontend Testing
 
-### Environment setup and dependency installation
-
-Follow the README "Run Locally" section. From the repository root:
-
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m pip check
-Copy-Item .env.example .env
-notepad .env
-```
-
-Set `TAVILY_API_KEY`, `OPENROUTER_API_KEY`, and optionally `OPENROUTER_MODEL` (defaults to `openrouter/free`) in `.env`. Keep `.env` private.
-
-### Starting and opening the dashboard
-
-```powershell
-.\.venv\Scripts\python.exe app.py
-```
-
-Open `http://127.0.0.1:8787/`. FastAPI serves `web/index.html` directly; no separate frontend server or build step exists.
+Follow the "Run Locally" steps in [README.md](../README.md) and the sections above for environment setup, dependency installation, and starting the application; they are not repeated here. What follows is the local verification workflow on top of a running app.
 
 ### Running a research query
 
@@ -367,7 +366,8 @@ Press `Ctrl+C` in the terminal running Uvicorn.
 - Missing environment variables: create `.env` from `.env.example`; `TAVILY_API_KEY` absence makes Tavily return no results; missing `OPENROUTER_API_KEY` causes `POST /research` to fail with `configuration_error`. `OPENROUTER_MODEL` defaults to `openrouter/free`.
 - Invalid API keys (HTTP 401): reported as `authentication_error` with safe error feedback; exception details and keys are not exposed.
 - Insufficient credits (HTTP 402), permissions (HTTP 403), unavailable model/provider (HTTP 404/503), or context limits (HTTP 413/context 400): each maps to a distinct sanitized error code; no paid fallback is used.
-- OpenRouter rate limits (HTTP 429) or timeouts (HTTP 408/504 or 55 s timeout): pipeline returns a failed result with sanitized feedback; no report is approved after an error.
+- OpenRouter rate limits (HTTP 429) or timeouts (HTTP 408/504 or 55 s timeout): pipeline returns a failed result with sanitized feedback; no report is approved after an error. Token-limit HTTP 200 responses with `finish_reason=length` (empty/non-string content or invalid JSON) get one bounded same-stage retry before the request ends as `failed`; they are never approved.
+- Request ends `failed` with feedback mentioning the total pipeline deadline and `logs/metrics.jsonl` shows `deadline_exhausted: true` plus `deadline_exhaustion_stage`: the default 240-second total pipeline budget was exhausted. This is not a content defect and no further retry/revision runs; raise `run_pipeline(..., total_deadline=...)` if a longer local budget is needed. The deadline is logical, so cancellation-resistant async work or a synchronous worker thread may still finish briefly in the background after the response returns; worker threads are never forcibly killed.
 - Search API failures or empty results: `/research` may return `no_evidence`; no OpenRouter call is made in that path.
 - Switching models: change `OPENROUTER_MODEL` in `.env` (for example to another OpenRouter model ID) and restart `app.py`.
 - Dashboard not loading: confirm `web/index.html` exists; otherwise `GET /` returns 404 `{"error":{"code":"not_found","message":"Dashboard not found."}}`.

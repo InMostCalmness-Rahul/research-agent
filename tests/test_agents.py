@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import copy
+import http.server
 import json
+import logging
+import socketserver
+import threading
+import time
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 import agents
+import metrics
 
 VALID_REPORT = {
     "title": "Rodent trap results",
@@ -1569,3 +1575,518 @@ def test_evaluate_passes_sdk_request_timeout_and_disables_retries(fake_openai):
     assert created["timeout"] == agents.REQUEST_TIMEOUT
     assert created["follow_redirects"] is False
     assert str(client.requests[0].url) == agents.OPENROUTER_URL
+
+
+# ---------------------------------------------------------------------------
+# Latency bounds, total request deadline, and safe metrics
+# ---------------------------------------------------------------------------
+
+
+def test_summarize_sends_output_token_limit(fake_openai):
+    client, _ = fake_openai(json_reply(VALID_REPORT))
+
+    agents.summarize("topic", make_evidence())
+
+    call = client.chat.completions.calls[0]
+    assert call["max_tokens"] == agents.SUMMARIZE_MAX_TOKENS
+    assert isinstance(call["max_tokens"], int) and call["max_tokens"] > 0
+
+
+def test_evaluate_sends_output_token_limit(fake_openai):
+    client, _ = fake_openai(evaluation_reply([supported_check(0)], feedback="ok"))
+
+    agents.evaluate("topic", make_evidence(), VALID_REPORT)
+
+    call = client.chat.completions.calls[0]
+    assert call["max_tokens"] == agents.EVALUATE_MAX_TOKENS
+    assert isinstance(call["max_tokens"], int) and call["max_tokens"] > 0
+
+
+def test_prompt_evidence_is_bounded_but_lookup_keeps_full_text():
+    words = " ".join(f"word{i:05d}" for i in range(1500))
+    assert len(words) > agents.EVIDENCE_TEXT_LIMIT
+
+    payload, lookup = agents.prepare_evidence([{"id": "e1", "text": words}])
+
+    prompt_text = payload[0]["text"]
+    assert len(prompt_text) <= agents.EVIDENCE_TEXT_LIMIT
+    # Plain prefix cut at a word boundary, with no truncation marker that
+    # could break exact-quote matching against the full text.
+    assert words.startswith(prompt_text)
+    assert prompt_text.split(" ")[-1].startswith("word")
+    # Validation (exact quotes) and API responses keep the full slice text.
+    assert lookup["e1"]["text"] == words
+
+    # Short passages keep the original single-object behavior.
+    short_payload, short_lookup = agents.prepare_evidence(
+        [{"id": "e1", "text": "short passage"}]
+    )
+    assert short_payload[0] is short_lookup["e1"]
+
+
+def test_total_deadline_aborts_hanging_request_as_timeout(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    monkeypatch.setattr(agents, "REQUEST_TIMEOUT", 0.05)
+
+    class HangingClient:
+        """Stalls until the watchdog closes it, like a trickling response."""
+
+        def __init__(self):
+            self.closed = threading.Event()
+
+        def post(self, *args, **kwargs):
+            assert self.closed.wait(timeout=5.0), "watchdog never closed the client"
+            raise httpx.ReadError("connection closed by watchdog")
+
+        def close(self):
+            self.closed.set()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(agents, "http_client_factory", HangingClient)
+
+    started = time.perf_counter()
+    with pytest.raises(agents.AgentTimeoutError) as exc_info:
+        agents.summarize("topic", make_evidence())
+    elapsed = time.perf_counter() - started
+
+    assert exc_info.value.code == "timeout"
+    # The worker thread ended at the deadline instead of surviving until the
+    # pipeline's outer wait_for timeout.
+    assert elapsed < 2.0
+
+    records = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == metrics.LOGGER_NAME
+    ]
+    assert records, "a timeout must still be measured"
+    assert records[-1]["stage"] == "openrouter"
+    assert records[-1]["status"] == "timeout"
+
+
+def test_total_deadline_timer_is_cancelled_once_the_request_completes():
+    client = httpx.Client()
+
+    deadline = agents._TotalDeadline(client, 30.0)
+    with deadline:
+        pass
+    client.close()
+
+    assert deadline.cancelled is True
+    assert deadline.fired is False
+
+
+def test_real_httpx_trickling_response_is_bounded_by_total_deadline(monkeypatch):
+    """Regression for the live timeout: trickling defeats per-phase timeouts.
+
+    The local server (no external network) answers immediately and then
+    trickles bytes with gaps far below the per-phase read timeout, so plain
+    ``httpx`` would keep reading past the deadline - exactly what let the
+    pipeline's 60-second ``wait_for`` fire first in the live failure.  The
+    watchdog must abort at the total deadline and surface
+    ``AgentTimeoutError`` instead of letting the call run for the stream.
+    """
+
+    class TrickleHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "4000")
+            self.end_headers()
+            try:
+                for _ in range(16):  # ~4 s of trickled bytes
+                    self.wfile.write(b'{"choices":[]}')
+                    self.wfile.flush()
+                    time.sleep(0.25)
+            except Exception:
+                pass  # the watchdog closed the connection
+
+        def log_message(self, *args):
+            pass
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), TrickleHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    monkeypatch.setattr(agents, "OPENROUTER_URL", f"http://127.0.0.1:{port}/chat")
+    monkeypatch.setattr(agents, "http_client_factory", agents._make_client)
+    # Per-phase timeout (0.6 s) exceeds each trickle gap (0.25 s), so only
+    # the total deadline can stop the request - as in the live failure.
+    monkeypatch.setattr(agents, "REQUEST_TIMEOUT", 0.6)
+
+    started = time.perf_counter()
+    try:
+        with pytest.raises(agents.AgentTimeoutError) as exc_info:
+            agents.summarize("topic", [{"id": "e1", "text": "local passage"}])
+        elapsed = time.perf_counter() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert exc_info.value.code == "timeout"
+    # Bounded by the 0.6 s total deadline plus slack, not the ~4 s stream.
+    assert 0.4 < elapsed < 2.5
+
+
+def test_openrouter_metrics_record_duration_and_request_id_without_secrets(
+    fake_openai, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    response = httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": json.dumps(VALID_REPORT)}}]},
+        headers={"x-request-id": "req-abc123"},
+    )
+    fake_openai(response)
+
+    agents.summarize("  rodent traps  ", make_evidence())
+
+    records = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == metrics.LOGGER_NAME
+    ]
+    assert len(records) == 1
+    record = records[0]
+    assert record["stage"] == "openrouter"
+    assert record["action"] == "summarize"
+    assert record["status"] == "ok"
+    assert record["request_id"] == "req-abc123"
+    assert isinstance(record["duration_ms"], int) and record["duration_ms"] >= 0
+    assert record["ts"]
+    # Only whitelisted fields may ever appear in a record.
+    assert set(record) <= set(metrics._ALLOWED_FIELDS) | {"ts"}
+    serialized = json.dumps(records)
+    assert "test-api-key" not in serialized
+    assert "test-model" not in serialized
+    assert "rodent traps" not in serialized
+    assert "Rats avoided" not in serialized
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: response diagnostics and provider metadata
+# ---------------------------------------------------------------------------
+
+
+def metric_records(caplog):
+    """Parsed JSON records emitted on the metrics logger."""
+    return [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == metrics.LOGGER_NAME
+    ]
+
+
+def openrouter_record(caplog):
+    """The single ``openrouter`` record of a one-request test."""
+    records = [record for record in metric_records(caplog) if record["stage"] == "openrouter"]
+    assert len(records) == 1
+    return records[0]
+
+
+def metadata_reply(
+    content,
+    *,
+    model="meta-llama/llama-3.3-70b-instruct:free",
+    finish_reason="stop",
+    include_model=True,
+    include_finish=True,
+):
+    """HTTP 200 reply carrying provider metadata around the message content."""
+    choice: dict = {"message": {"content": content}}
+    if include_finish:
+        choice["finish_reason"] = finish_reason
+    payload: dict = {"choices": [choice]}
+    if include_model:
+        payload["model"] = model
+    return httpx.Response(200, json=payload)
+
+
+@pytest.mark.parametrize(
+    ("http_response", "expected_category", "expected_message"),
+    [
+        (
+            httpx.Response(200, text="not json"),
+            "body_not_json",
+            "OpenRouter HTTP response was not valid JSON.",
+        ),
+        (
+            httpx.Response(200, json=[]),
+            "not_object",
+            "OpenRouter HTTP response JSON must be an object.",
+        ),
+        (
+            httpx.Response(200, json={"choices": []}),
+            "no_choices",
+            "OpenRouter response did not contain any choices.",
+        ),
+        (
+            httpx.Response(200, json={"choices": [{"message": {"content": None}}]}),
+            "empty_or_non_string_content",
+            "OpenRouter response did not contain JSON content.",
+        ),
+        (
+            httpx.Response(200, json={"choices": [{"message": {"content": "not json"}}]}),
+            "content_not_json",
+            "OpenRouter response was not valid JSON.",
+        ),
+        (
+            httpx.Response(200, json={"choices": [{"message": {"content": "[]"}}]}),
+            "content_not_object",
+            "OpenRouter response JSON must be an object.",
+        ),
+    ],
+)
+def test_response_failure_categories_preserve_public_contract(
+    http_response, expected_category, expected_message, fake_openai, caplog
+):
+    """Six diagnostic categories, one unchanged public error contract."""
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    fake_openai(http_response)
+
+    with pytest.raises(agents.AgentResponseError) as exc_info:
+        agents.summarize("topic", make_evidence())
+
+    # Unchanged public contract: same class, same code, same safe message.
+    assert exc_info.value.code == "invalid_response"
+    assert str(exc_info.value) == expected_message
+    # Internal diagnostic category, never model output.
+    assert exc_info.value.category == expected_category
+    assert expected_category in agents.RESPONSE_DIAGNOSTIC_CATEGORIES
+
+    record = openrouter_record(caplog)
+    assert record["status"] == "invalid_response"
+    assert record["reason"] == expected_category
+    assert record["action"] == "summarize"
+    assert record["http_status"] == 200
+    # Every HTTP 200 record carries a normalized finish_reason.
+    assert record["finish_reason"] in agents.FINISH_REASONS
+    assert "model" not in record  # these payloads carry no model field
+    serialized = json.dumps(metric_records(caplog))
+    assert "test-api-key" not in serialized
+    assert "rodent traps" not in serialized
+    assert "Rats avoided" not in serialized
+
+
+def test_successful_response_records_serving_model_and_finish_reason(
+    fake_openai, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    fake_openai(metadata_reply(json.dumps(VALID_REPORT)))
+
+    agents.summarize("  rodent traps  ", make_evidence())
+
+    record = openrouter_record(caplog)
+    assert record["status"] == "ok"
+    assert record["model"] == "meta-llama/llama-3.3-70b-instruct:free"
+    assert record["finish_reason"] == "stop"
+    assert record["http_status"] == 200
+    assert record["action"] == "summarize"
+    # No failure category on a successful parse.
+    assert "reason" not in record
+    # Observability only: no key, env model name, topic, evidence, or
+    # model response content may appear in any record.
+    serialized = json.dumps(metric_records(caplog))
+    assert "test-api-key" not in serialized
+    assert "test-model" not in serialized
+    assert "rodent traps" not in serialized
+    assert "Rats avoided" not in serialized
+    assert "Rodent trap results" not in serialized
+
+
+def test_missing_model_metadata_omits_the_model_field(fake_openai, caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    fake_openai(metadata_reply(json.dumps(VALID_REPORT), include_model=False))
+
+    agents.summarize("topic", make_evidence())
+
+    record = openrouter_record(caplog)
+    assert record["status"] == "ok"
+    assert "model" not in record
+    assert record["finish_reason"] == "stop"
+
+
+def test_missing_finish_reason_normalizes_to_unknown(fake_openai, caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    fake_openai(metadata_reply(json.dumps(VALID_REPORT), include_finish=False))
+
+    agents.summarize("topic", make_evidence())
+
+    record = openrouter_record(caplog)
+    assert record["finish_reason"] == "unknown"
+    assert record["finish_reason"] in agents.FINISH_REASONS
+
+
+def test_response_error_without_finish_reason_exposes_unknown(fake_openai):
+    fake_openai(metadata_reply(None, include_finish=False))
+
+    with pytest.raises(agents.AgentResponseError) as exc_info:
+        agents.summarize("topic", make_evidence())
+
+    assert exc_info.value.category == "empty_or_non_string_content"
+    assert exc_info.value.finish_reason == "unknown"
+    assert exc_info.value.finish_reason in agents.FINISH_REASONS
+
+
+@pytest.mark.parametrize(
+    ("raw_finish", "expected"),
+    [
+        ("stop", "stop"),
+        ("length", "length"),
+        ("content_filter", "content_filter"),
+        ("tool_calls", "tool_calls"),
+        (" Length ", "length"),  # case and whitespace normalized
+        ("max_tokens", "unknown"),  # provider-specific value
+        ("banana", "unknown"),
+        ("", "unknown"),
+        (None, "unknown"),
+        (5, "unknown"),
+    ],
+)
+def test_finish_reason_normalizes_to_the_bounded_set(
+    raw_finish, expected, fake_openai, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    fake_openai(metadata_reply(json.dumps(VALID_REPORT), finish_reason=raw_finish))
+
+    agents.summarize("topic", make_evidence())
+
+    record = openrouter_record(caplog)
+    assert record["finish_reason"] == expected
+    assert record["finish_reason"] in agents.FINISH_REASONS
+
+
+@pytest.mark.parametrize(
+    ("raw_model", "expected"),
+    [
+        ("meta-llama/llama-3.3:free", "meta-llama/llama-3.3:free"),
+        ("model with spaces/and\ttabs", "modelwithspaces/andtabs"),
+        ('evil"model\ninjection', "evilmodelinjection"),
+        ("x" * 120, "x" * 80),  # bounded to 80 characters
+        ("", None),  # empty after cleaning -> field omitted
+        ("   ", None),
+        (None, None),  # non-string -> field omitted
+        (123, None),
+        ("test-api-key", None),  # echoes the configured API key -> omitted
+        ("test-api-key/extra", None),  # contains the API key -> omitted
+        ("extra/test-api-key", None),  # is part of the API key -> omitted
+    ],
+)
+def test_serving_model_id_is_sanitized_before_recording(
+    raw_model, expected, fake_openai, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    fake_openai(metadata_reply(json.dumps(VALID_REPORT), model=raw_model))
+
+    agents.summarize("topic", make_evidence())
+
+    record = openrouter_record(caplog)
+    if expected is None:
+        assert "model" not in record
+    else:
+        assert record["model"] == expected
+        assert len(record["model"]) <= 80
+    serialized = json.dumps(metric_records(caplog))
+    assert "test-api-key" not in serialized
+
+
+def test_truncated_json_with_length_finish_reason_is_diagnosed(
+    fake_openai, caplog
+):
+    """The live-failure signal: cut output plus finish_reason=length."""
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    truncated = '{"title":"T","key_points":[{"text":"cut'
+    fake_openai(metadata_reply(truncated, finish_reason="length"))
+
+    with pytest.raises(agents.AgentResponseError) as exc_info:
+        agents.summarize("topic", make_evidence())
+
+    assert exc_info.value.code == "invalid_response"
+    assert exc_info.value.category == "content_not_json"
+    # The normalized finish_reason is also exposed internally on the error so
+    # the pipeline can distinguish token-limit truncation from other failures.
+    assert exc_info.value.finish_reason == "length"
+    record = openrouter_record(caplog)
+    assert record["status"] == "invalid_response"
+    assert record["reason"] == "content_not_json"
+    assert record["finish_reason"] == "length"
+    # The truncated model output itself is never recorded.
+    assert "key_points" not in json.dumps(metric_records(caplog))
+
+
+@pytest.mark.parametrize(
+    ("content", "finish_reason"),
+    [
+        (None, "content_filter"),
+        ("", "content_filter"),
+        (None, "length"),
+        ("", "length"),
+        ("   ", "stop"),
+        (123, "stop"),
+        (["list", "of", "parts"], "stop"),
+    ],
+)
+def test_empty_or_non_string_content_is_diagnosed_without_recording_it(
+    content, finish_reason, fake_openai, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    response = httpx.Response(
+        200,
+        json={
+            "model": "free/refusing-model:free",
+            "choices": [
+                {
+                    "finish_reason": finish_reason,
+                    "message": {
+                        "refusal": "I cannot help with that request.",
+                        "content": content,
+                    },
+                }
+            ],
+        },
+    )
+    fake_openai(response)
+
+    with pytest.raises(agents.AgentResponseError) as exc_info:
+        agents.summarize("topic", make_evidence())
+
+    assert exc_info.value.code == "invalid_response"
+    assert exc_info.value.category == "empty_or_non_string_content"
+    assert exc_info.value.finish_reason == finish_reason
+    record = openrouter_record(caplog)
+    assert record["reason"] == "empty_or_non_string_content"
+    assert record["finish_reason"] == finish_reason
+    assert record["model"] == "free/refusing-model:free"
+    # Refusal text and message content are model output: never recorded.
+    serialized = json.dumps(metric_records(caplog))
+    assert "I cannot help" not in serialized
+    assert "refusal" not in serialized
+
+
+def test_validation_failure_keeps_invalid_report_code_and_no_category(
+    fake_openai, caplog
+):
+    """Report validation is untouched and never becomes a response category."""
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    raw = copy.deepcopy(VALID_REPORT)
+    raw["key_points"][0]["evidence_ids"] = ["e99"]
+    fake_openai(json_reply(raw))
+
+    with pytest.raises(agents.AgentValidationError) as exc_info:
+        agents.summarize("topic", make_evidence())
+
+    assert exc_info.value.code == "invalid_report"
+    assert exc_info.value.category is None
+    assert exc_info.value.finish_reason is None
+    # Parsing succeeded, so the openrouter record shows ok: validation is a
+    # separate stage with its own code, never invalid_response.
+    record = openrouter_record(caplog)
+    assert record["status"] == "ok"
+    assert "reason" not in record

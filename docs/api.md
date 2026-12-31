@@ -10,6 +10,7 @@
 | `POST /research` | **Implemented** | Validates `topic`, calls `pipeline.run_pipeline()`, returns the pipeline response. |
 | `GET /health` | **Implemented** | Returns `{"status": "ok"}` to report local process liveness only. |
 | `GET /` | **Implemented** | Serves the research dashboard at `web/index.html`; returns HTTP 404 only if the file is missing. |
+| `GET /docs`, `GET /redoc`, `GET /openapi.json` | **Framework-provided** | FastAPI's default interactive API documentation and OpenAPI schema; not custom routes. |
 
 The `/find`, `/inspect`, and `/open` endpoints are defined unchanged in `server.py` as part of the Tiffin engine integrated from [agent-search-engine](https://github.com/InMostCalmness-Rahul/agent-search-engine). The integrated application in `app.py` reuses that same FastAPI `app`, adds `/research`, `/health`, and `/`, and defaults to `http://127.0.0.1:8787`, binding only to `127.0.0.1`.
 
@@ -381,10 +382,13 @@ If an unexpected pipeline exception escapes, the route returns **HTTP 500** with
 - Every key point has non-empty `text` and non-empty `evidence_ids`, and every ID must exist in the evidence lookup.
 - Unknown model fields (including model-supplied URL, date, trust, or sources) are ignored and never returned.
 - Programmatic validation rejects key points citing unknown IDs. If some valid points remain, they are retained and a limitation describes the rejected points. If zero valid key points remain, the sanitized report is `null` for that attempt and is never evaluated or approved.
-- At most two revisions after the initial report (three summarization attempts and three evaluation calls maximum).
+- At most two revisions after the initial report (three summarization attempts and three evaluation calls maximum). Stage timeouts are budgeted separately: a summarizer or evaluator timeout gets at most one timeout-triggered retry per request (both stages share it), a second timeout ends the request as `failed` with the revisions actually performed, and a timeout never produces approval. Token-limit responses (`finish_reason` `length` with empty/non-string content or non-empty content that fails JSON parsing) are also budgeted separately: at most one length-triggered retry per request (both stages share it) repeats the identical stage call without consuming a revision, and a second such response ends the request immediately as `failed` with the revisions actually performed, the current attempt's sanitized report (or `null` when summarization failed), and explicit error feedback. Other invalid responses (including invalid JSON with a `finish_reason` other than `length`) keep the full two-revision budget.
+- One absolute monotonic total deadline (`TOTAL_JOB_DEADLINE = 240.0` seconds by default; overridable via `pipeline.run_pipeline(..., total_deadline=...)`, `None` disables) starts when pipeline execution begins and covers research retrieval, summarization, evaluation, semantic revisions, and technical retries without being reset. Remaining budget is checked before every operation and effective timeouts are capped at it. On expiry, no further operation, retry, or revision starts and the response is terminal `failed` (never `approved` and never `no_evidence`) with explicit sanitized deadline feedback, revisions actually performed, validated partial evidence retrieved so far (or `[]`), and the current attempt's sanitized report (or `null`). Deadline expiry does not consume the timeout or length retry budgets. External cancellation propagates as `asyncio.CancelledError` rather than becoming a response. The deadline is logical, not a hard wall-clock guarantee (cancellation-resistant coroutines and synchronous worker threads are not killed). Deadline fields are internal/operational only and never appear in API responses.
+- `evaluation.revisions` is always the number of revisions actually performed after the initial report (`0` to `2`); timeout-triggered retries advance to the next attempt and are counted, while same-attempt token-limit length retries are not revisions.
 - Evaluator feedback, programmatic validation feedback, and summarizer/evaluator error feedback must be supplied to every subsequent revision.
 - Evaluator status `needs_revision` is intermediate only and is never returned as the final `/research` status.
 - If evidence is empty, no OpenRouter call is made and the response is `no_evidence`.
+- Response diagnostics - the internal failure category (for example `content_not_json`), the serving model id, and `finish_reason` - are used internally for retry decisions and recorded only in operational logs. They never appear in any API response or dashboard field, and the response schemas above are unchanged. Deadline metrics (`deadline_exhausted`, `deadline_exhaustion_stage`, `deadline_budget_ms`, `remaining_budget_ms`) are likewise log-only and never appear in API responses.
 
 ## Endpoint: `GET /health`
 
@@ -417,10 +421,26 @@ Returns HTTP 200 with the implemented dashboard from `web/index.html` (`text/htm
 
 The dashboard is a plain HTML/CSS/JavaScript page with no build step or external assets. It calls `POST /research` with `{"topic": "..."}` and renders `approved`, `failed`, and `no_evidence` responses. It treats all API content as untrusted text, renders dynamic content using DOM nodes/`textContent`, and links evidence URLs only when they are valid `http:`/`https:` URLs. It does not store results or credentials in browser storage and exposes no API keys or environment values. `GET /` itself makes no OpenRouter or Tiffin call.
 
+## Framework-provided API documentation routes
+
+FastAPI serves its default documentation routes for the shared application (no custom code is involved):
+
+| Route | Returns |
+| --- | --- |
+| `GET /docs` | Swagger UI (`text/html`). |
+| `GET /redoc` | ReDoc reference page (`text/html`). |
+| `GET /openapi.json` | The OpenAPI schema as JSON. |
+
+The schema currently lists `POST /find`, `POST /inspect`, `POST /open`, `POST /research`, and `GET /health`. `GET /` is registered with `include_in_schema=False` and therefore does not appear in it. Schema contents describe routes and models only — they never include environment values, API keys, or example credentials.
+
+There are **no analytics, metrics, history, or database endpoints**. Operational metrics are written only to logs (see [analytics-and-dashboard.md](analytics-and-dashboard.md)); nothing in this API reads or serves them.
+
 ## Related documents
 
 - [README.md](../README.md)
 - [architecture.md](architecture.md)
 - [development.md](development.md)
 - [security-and-privacy.md](security-and-privacy.md)
+- [analytics-and-dashboard.md](analytics-and-dashboard.md)
+- [../ROADMAP.md](../ROADMAP.md)
 - [AGENTS.md](../AGENTS.md)

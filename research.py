@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
 from typing import Any, Awaitable, Callable
 
+import deadline
 import fetch
+import metrics
 import server
 
 FIND_TIMEOUT = 19.0
@@ -33,14 +36,68 @@ __all__ = [
 ]
 
 
-async def _call(fn: AsyncCall, body: dict[str, Any], timeout: float) -> Any:
-    """Run one Tiffin call with its own timeout; failures become no result."""
+async def _call(
+    fn: AsyncCall,
+    body: dict[str, Any],
+    timeout: float,
+    stage: str,
+    *,
+    deadline_at: float | None = None,
+) -> Any:
+    """Run one Tiffin call with its own timeout; failures become no result.
+
+    When ``deadline_at`` is given, the operation is additionally bounded by
+    the remaining total-pipeline budget and never receives a timeout longer
+    than that remaining budget.  Total-deadline exhaustion propagates as
+    ``deadline.PipelineDeadlineExhausted`` (never as an ordinary timeout or
+    skipped result) so the pipeline can terminate as ``failed`` while keeping
+    partial evidence.  Ordinary Tiffin failures and timeouts still become
+    ``None``.
+
+    Records the stage duration and outcome through ``metrics``.  Only the
+    stage name, duration, and a bounded status label are logged - never the
+    URL, query, or reply content.
+    """
+    started = time.perf_counter()
     try:
-        return await asyncio.wait_for(fn(body), timeout=timeout)
-    except (server.Fail, fetch.Blocked, asyncio.TimeoutError):
+        result = await deadline.await_with_limits(
+            lambda: fn(body),
+            stage=stage,
+            timeout=timeout,
+            deadline_at=deadline_at,
+        )
+    except deadline.PipelineDeadlineExhausted:
+        metrics.record(
+            stage=stage,
+            duration_ms=metrics.elapsed_ms(started),
+            status="deadline_exhausted",
+        )
+        raise
+    except asyncio.TimeoutError:
+        metrics.record(
+            stage=stage, duration_ms=metrics.elapsed_ms(started), status="timeout"
+        )
+        return None
+    except (server.Fail, fetch.Blocked):
+        metrics.record(
+            stage=stage, duration_ms=metrics.elapsed_ms(started), status="blocked"
+        )
         return None
     except Exception:
+        metrics.record(
+            stage=stage, duration_ms=metrics.elapsed_ms(started), status="error"
+        )
         return None
+    if isinstance(result, dict) and "error" in result:
+        status = "provider_error"
+    elif result is None:
+        status = "empty"
+    else:
+        status = "ok"
+    metrics.record(
+        stage=stage, duration_ms=metrics.elapsed_ms(started), status=status
+    )
+    return result
 
 
 def _non_empty_string(value: Any) -> str | None:
@@ -128,6 +185,7 @@ async def research(
     inspect_timeout: float = INSPECT_TIMEOUT,
     open_timeout: float = OPEN_TIMEOUT,
     max_open_slices: int = MAX_OPEN_SLICES,
+    deadline_at: float | None = None,
 ) -> list[dict[str, Any]]:
     """Collect opened-slice evidence for ``topic``.
 
@@ -139,6 +197,14 @@ async def research(
     ``max_open_slices`` is a global budget for extra /open attempts beyond each
     inspected page's guaranteed first slice.  Every extra attempt counts,
     whether it succeeds, fails, times out, or returns malformed content.
+
+    ``deadline_at`` is an optional absolute ``time.perf_counter()`` deadline
+    propagated from ``pipeline.run_pipeline()``.  Before each find/inspect/open
+    operation the remaining budget is checked; the operation's timeout is
+    capped at the remaining budget, and no operation starts after expiry.
+    Expiry raises ``deadline.PipelineDeadlineExhausted`` with the evidence
+    opened so far attached as ``.evidence`` (deterministic ``e1``, ``e2``, ...
+    IDs preserved).  ``None`` preserves the previous per-call behaviour.
     """
     if not isinstance(topic, str) or not topic.strip():
         return []
@@ -146,71 +212,109 @@ async def research(
     find_call = find_fn or server.do_find
     inspect_call = inspect_fn or server.do_inspect
     open_call = open_fn or server.do_open
+    started = time.perf_counter()
 
-    find_reply = await _call(find_call, {"query": query}, find_timeout)
-    if not isinstance(find_reply, dict) or "error" in find_reply:
-        return []
-    raw_results = find_reply.get("results")
-    if not isinstance(raw_results, list):
-        return []
-
-    pages = []
-    for raw in raw_results:
-        page = _page(raw)
-        if page is not None:
-            pages.append(page)
-            if len(pages) >= MAX_FIND_RESULTS:
-                break
+    def _finish(result: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        metrics.record(
+            stage="research",
+            duration_ms=metrics.elapsed_ms(started),
+            status="ok" if result else "no_evidence",
+            count=len(result),
+        )
+        return result
 
     evidence: list[dict[str, Any]] = []
-    open_attempts = 0
-    first_slice_attempts = 0
-    for page in pages:
-        inspect_reply = await _call(
-            inspect_call,
-            {"url": page["url"], "query": query},
-            inspect_timeout,
+    try:
+        find_reply = await _call(
+            find_call,
+            {"query": query},
+            find_timeout,
+            stage="find",
+            deadline_at=deadline_at,
         )
-        if not isinstance(inspect_reply, dict) or "error" in inspect_reply:
-            continue
-        slice_ids = _slice_ids(inspect_reply.get("outline"))
-        if not slice_ids:
-            continue
-        inspect_warnings = _warnings(inspect_reply.get("warnings"))
+        if not isinstance(find_reply, dict) or "error" in find_reply:
+            return _finish([])
+        raw_results = find_reply.get("results")
+        if not isinstance(raw_results, list):
+            return _finish([])
 
-        for index, slice_id in enumerate(slice_ids):
-            first_slice = index == 0
-            # The first valid slice of every inspected page is always attempted.
-            # Every other /open call consumes the global extra-slice budget,
-            # regardless of whether the call succeeds or fails.
-            if not first_slice and open_attempts - first_slice_attempts >= max_open_slices:
-                break
-            open_attempts += 1
-            if first_slice:
-                first_slice_attempts += 1
-            open_reply = await _call(
-                open_call,
-                {"url": page["url"], "slice_id": slice_id},
-                open_timeout,
+        pages = []
+        for raw in raw_results:
+            page = _page(raw)
+            if page is not None:
+                pages.append(page)
+                if len(pages) >= MAX_FIND_RESULTS:
+                    break
+
+        open_attempts = 0
+        first_slice_attempts = 0
+        for page in pages:
+            inspect_reply = await _call(
+                inspect_call,
+                {"url": page["url"], "query": query},
+                inspect_timeout,
+                stage="inspect",
+                deadline_at=deadline_at,
             )
-            if not isinstance(open_reply, dict) or "error" in open_reply:
+            if not isinstance(inspect_reply, dict) or "error" in inspect_reply:
                 continue
-            content = open_reply.get("content")
-            if not isinstance(content, str) or not content.strip():
+            slice_ids = _slice_ids(inspect_reply.get("outline"))
+            if not slice_ids:
                 continue
-            opened_date = _non_empty_string(open_reply.get("date"))
-            evidence.append(
-                {
-                    "id": f"e{len(evidence) + 1}",
-                    "url": page["url"],
-                    "title": page["title"],
-                    "date": opened_date if opened_date is not None else page["date"],
-                    "trust": page["trust"],
-                    "warnings": _merge_warnings(
-                        inspect_warnings,
-                        _warnings(open_reply.get("warnings")),
-                    ),
-                    "text": content,
-                }
-            )
-    return evidence
+            inspect_warnings = _warnings(inspect_reply.get("warnings"))
+
+            for index, slice_id in enumerate(slice_ids):
+                first_slice = index == 0
+                # The first valid slice of every inspected page is always
+                # attempted.  Every other /open call consumes the global
+                # extra-slice budget, regardless of whether the call succeeds
+                # or fails.
+                if (
+                    not first_slice
+                    and open_attempts - first_slice_attempts >= max_open_slices
+                ):
+                    break
+                open_attempts += 1
+                if first_slice:
+                    first_slice_attempts += 1
+                open_reply = await _call(
+                    open_call,
+                    {"url": page["url"], "slice_id": slice_id},
+                    open_timeout,
+                    stage="open",
+                    deadline_at=deadline_at,
+                )
+                if not isinstance(open_reply, dict) or "error" in open_reply:
+                    continue
+                content = open_reply.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                opened_date = _non_empty_string(open_reply.get("date"))
+                evidence.append(
+                    {
+                        "id": f"e{len(evidence) + 1}",
+                        "url": page["url"],
+                        "title": page["title"],
+                        "date": (
+                            opened_date
+                            if opened_date is not None
+                            else page["date"]
+                        ),
+                        "trust": page["trust"],
+                        "warnings": _merge_warnings(
+                            inspect_warnings,
+                            _warnings(open_reply.get("warnings")),
+                        ),
+                        "text": content,
+                    }
+                )
+        return _finish(evidence)
+    except deadline.PipelineDeadlineExhausted as exc:
+        exc.evidence = list(evidence)
+        metrics.record(
+            stage="research",
+            duration_ms=metrics.elapsed_ms(started),
+            status="deadline_exhausted",
+            count=len(evidence),
+        )
+        raise

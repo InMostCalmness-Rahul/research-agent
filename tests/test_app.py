@@ -424,13 +424,18 @@ def test_lifespan_startup_error_closes_created_fetcher(fake_fetchers, monkeypatc
     assert fake_fetchers[0].closed == 1
 
 
-def test_main_binds_only_to_loopback(monkeypatch):
+def test_main_binds_only_to_loopback_and_installs_metrics(monkeypatch):
     calls = []
+    installs = []
 
     def fake_run(application, **kwargs):
         calls.append((application, kwargs))
 
+    def fake_install(log_file=None):
+        installs.append(log_file)
+
     monkeypatch.setattr(web_app.uvicorn, "run", fake_run)
+    monkeypatch.setattr(web_app.metrics, "install", fake_install)
 
     web_app.main(["--port", "9012"])
 
@@ -439,3 +444,7 @@ def test_main_binds_only_to_loopback(monkeypatch):
     assert application is web_app.app
     assert kwargs["host"] == "127.0.0.1"
     assert kwargs["port"] == 9012
+    # Real runs emit stage metrics to the gitignored logs directory.
+    assert len(installs) == 1
+    assert installs[0].endswith("metrics.jsonl")
+    assert "logs" in installs[0].replace("\\", "/").split("/")

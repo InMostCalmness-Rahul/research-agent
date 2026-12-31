@@ -1,9 +1,14 @@
 """Focused tests for research.py with fake in-process Tiffin functions."""
 import asyncio
+import json
+import logging
+import time
 
 import pytest
 
+import deadline
 import fetch
+import metrics
 import research
 import server
 
@@ -906,3 +911,445 @@ def test_blank_or_invalid_topic_returns_empty_without_calling_find(topic):
     )
 
     assert evidence == []
+
+
+# ---------------------------------------------------------------------------
+# Stage metrics
+# ---------------------------------------------------------------------------
+
+
+def _metric_records(caplog):
+    return [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == metrics.LOGGER_NAME
+    ]
+
+
+def test_stage_metrics_record_tiffin_calls_without_content(caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+
+    async def fake_find(body):
+        return {"results": [find_result("https://a.test/one")]}
+
+    async def fake_inspect(body):
+        return {"outline": outline("s1"), "warnings": []}
+
+    async def fake_open(body):
+        return opened("s1", "First slice text.")
+
+    evidence = asyncio.run(
+        research.research(
+            "rodent traps",
+            find_fn=fake_find,
+            inspect_fn=fake_inspect,
+            open_fn=fake_open,
+        )
+    )
+    assert evidence
+
+    records = _metric_records(caplog)
+    # One record per stage, in call order, then the whole research stage.
+    assert [record["stage"] for record in records] == [
+        "find",
+        "inspect",
+        "open",
+        "research",
+    ]
+    for record in records:
+        assert record["status"] == "ok"
+        assert isinstance(record["duration_ms"], int)
+        assert record["duration_ms"] >= 0
+        assert set(record) <= set(metrics._ALLOWED_FIELDS) | {"ts"}
+    assert records[-1]["count"] == 1
+
+    serialized = json.dumps(records)
+    assert "rodent traps" not in serialized
+    assert "https://a.test" not in serialized
+    assert "First slice text" not in serialized
+
+
+def test_stage_metrics_record_timeout_status_for_failed_calls(caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+
+    async def timing_out_find(body):
+        raise asyncio.TimeoutError()
+
+    evidence = asyncio.run(
+        research.research(
+            "rodent traps",
+            find_fn=timing_out_find,
+            inspect_fn=unexpected,
+            open_fn=unexpected,
+        )
+    )
+
+    assert evidence == []
+    records = _metric_records(caplog)
+    assert [record["stage"] for record in records] == ["find", "research"]
+    assert records[0]["status"] == "timeout"
+    assert records[1]["status"] == "no_evidence"
+    assert records[1]["count"] == 0
+    assert "rodent traps" not in json.dumps(records)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2B: total deadline propagation and partial evidence preservation
+# ---------------------------------------------------------------------------
+
+
+class _FakeClock:
+    def __init__(self, start=1000.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def _install_clock(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(time, "perf_counter", clock)
+    return clock
+
+
+def test_deadline_before_find_raises_without_calling_any_operation(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    clock = _install_clock(monkeypatch)
+
+    def any_call(body):
+        raise AssertionError("no operation should start after the deadline")
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=any_call,
+                inspect_fn=any_call,
+                open_fn=any_call,
+                deadline_at=clock.now - 1.0,
+            )
+        )
+
+    assert excinfo.value.stage == "find"
+    assert excinfo.value.evidence == []
+    records = _metric_records(caplog)
+    assert [r["stage"] for r in records] == ["find", "research"]
+    assert [r["status"] for r in records] == [
+        "deadline_exhausted",
+        "deadline_exhausted",
+    ]
+    assert "topic" not in json.dumps(records)
+
+
+def test_deadline_during_find_raises_instead_of_returning_empty(monkeypatch):
+    clock = _install_clock(monkeypatch)
+
+    async def slow_find(body):
+        clock.advance(6.0)
+        return {"results": []}
+
+    async def must_not_run(body):
+        raise AssertionError("inspect/open must not run after deadline exhaustion")
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=slow_find,
+                inspect_fn=must_not_run,
+                open_fn=must_not_run,
+                deadline_at=clock.now + 5.0,
+            )
+        )
+
+    assert excinfo.value.stage == "find"
+    assert excinfo.value.evidence == []
+
+
+def test_deadline_during_inspect_preserves_opened_evidence(monkeypatch):
+    clock = _install_clock(monkeypatch)
+    open_calls = []
+
+    async def fake_find(body):
+        return {
+            "results": [
+                find_result("https://a.test/one", title="Page A"),
+                find_result("https://b.test/two", title="Page B"),
+            ]
+        }
+
+    async def fake_inspect(body):
+        if body["url"] == "https://a.test/one":
+            return {"outline": outline("s1"), "warnings": []}
+        clock.advance(6.0)
+        return {"outline": outline("s1"), "warnings": []}
+
+    async def fake_open(body):
+        open_calls.append((body["url"], body["slice_id"]))
+        return opened(body["slice_id"], f"{body['url']} text")
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=fake_find,
+                inspect_fn=fake_inspect,
+                open_fn=fake_open,
+                deadline_at=clock.now + 5.0,
+            )
+        )
+
+    assert excinfo.value.stage == "inspect"
+    assert [item["id"] for item in excinfo.value.evidence] == ["e1"]
+    assert excinfo.value.evidence[0]["url"] == "https://a.test/one"
+    assert excinfo.value.evidence[0]["text"] == "https://a.test/one text"
+    assert open_calls == [("https://a.test/one", "s1")]
+
+
+def test_deadline_during_open_preserves_prior_evidence(monkeypatch):
+    clock = _install_clock(monkeypatch)
+    open_calls = []
+
+    async def fake_find(body):
+        return {"results": [find_result("https://a.test/one")]}
+
+    async def fake_inspect(body):
+        return {"outline": outline("s1", "s2", "s3"), "warnings": []}
+
+    async def fake_open(body):
+        open_calls.append(body["slice_id"])
+        if body["slice_id"] == "s1":
+            return opened("s1", "First slice text.")
+        clock.advance(6.0)
+        return opened(body["slice_id"], "Late slice text.")
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=fake_find,
+                inspect_fn=fake_inspect,
+                open_fn=fake_open,
+                deadline_at=clock.now + 5.0,
+            )
+        )
+
+    assert excinfo.value.stage == "open"
+    assert [item["id"] for item in excinfo.value.evidence] == ["e1"]
+    assert [item["text"] for item in excinfo.value.evidence] == [
+        "First slice text."
+    ]
+    assert open_calls == ["s1", "s2"]
+
+
+def test_timeout_error_inside_operation_is_not_deadline_exhaustion(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    clock = _install_clock(monkeypatch)
+
+    async def raising_timeout(body):
+        raise TimeoutError("raised inside the operation")
+
+    evidence = asyncio.run(
+        research.research(
+            "topic",
+            find_fn=raising_timeout,
+            inspect_fn=unexpected,
+            open_fn=unexpected,
+            find_timeout=10.0,
+            deadline_at=clock.now + 0.05,
+        )
+    )
+
+    assert evidence == []
+    records = _metric_records(caplog)
+    assert [r["stage"] for r in records] == ["find", "research"]
+    assert records[0]["status"] == "timeout"
+    assert records[1]["status"] == "no_evidence"
+
+
+def test_ordinary_find_timeout_remains_timeout_with_deadline_active(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    clock = _install_clock(monkeypatch)
+
+    async def hanging_find(body):
+        await asyncio.Event().wait()
+
+    evidence = asyncio.run(
+        research.research(
+            "topic",
+            find_fn=hanging_find,
+            inspect_fn=unexpected,
+            open_fn=unexpected,
+            find_timeout=0.01,
+            deadline_at=clock.now + 10.0,
+        )
+    )
+
+    assert evidence == []
+    records = _metric_records(caplog)
+    assert records[0]["status"] == "timeout"
+    assert records[1]["status"] == "no_evidence"
+
+
+def test_deadline_caps_find_timeout_to_remaining_budget(monkeypatch):
+    clock = _install_clock(monkeypatch)
+    started = {}
+
+    async def hanging_find(body):
+        started["elapsed_at_timeout"] = time.perf_counter()
+        await asyncio.Event().wait()
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=hanging_find,
+                inspect_fn=unexpected,
+                open_fn=unexpected,
+                find_timeout=10.0,
+                deadline_at=clock.now + 0.02,
+            )
+        )
+
+    assert excinfo.value.stage == "find"
+    assert excinfo.value.evidence == []
+
+
+def test_research_without_deadline_keeps_existing_behaviour():
+    async def fake_find(body):
+        return {"results": [find_result("https://a.test/one")]}
+
+    async def fake_inspect(body):
+        return {"outline": outline("s1"), "warnings": []}
+
+    async def fake_open(body):
+        return opened("s1", "First slice text.")
+
+    evidence = asyncio.run(
+        research.research(
+            "topic",
+            find_fn=fake_find,
+            inspect_fn=fake_inspect,
+            open_fn=fake_open,
+        )
+    )
+
+    assert [item["id"] for item in evidence] == ["e1"]
+
+
+def test_deadline_between_inspect_and_open_skips_open_without_evidence(
+    monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+    clock = _install_clock(monkeypatch)
+    original_slice_ids = research._slice_ids
+    advanced = {"done": False}
+    open_calls = []
+
+    def advancing_slice_ids(outline_value):
+        if not advanced["done"]:
+            advanced["done"] = True
+            clock.advance(6.0)
+        return original_slice_ids(outline_value)
+
+    monkeypatch.setattr(research, "_slice_ids", advancing_slice_ids)
+
+    async def fake_find(body):
+        return {"results": [find_result("https://a.test/one")]}
+
+    async def fake_inspect(body):
+        return {"outline": outline("s1"), "warnings": []}
+
+    async def spy_open(body):
+        open_calls.append(body)
+        return opened("s1", "Late slice text.")
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=fake_find,
+                inspect_fn=fake_inspect,
+                open_fn=spy_open,
+                deadline_at=clock.now + 5.0,
+            )
+        )
+
+    assert excinfo.value.stage == "open"
+    assert excinfo.value.evidence == []
+    assert open_calls == []
+    records = _metric_records(caplog)
+    assert [(r["stage"], r["status"]) for r in records] == [
+        ("find", "ok"),
+        ("inspect", "ok"),
+        ("open", "deadline_exhausted"),
+        ("research", "deadline_exhausted"),
+    ]
+
+
+def test_external_cancellation_propagates_without_deadline_metrics(caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+
+    async def run():
+        entered = asyncio.Event()
+
+        async def hanging_find(body):
+            entered.set()
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(
+            research.research(
+                "topic",
+                find_fn=hanging_find,
+                inspect_fn=unexpected,
+                open_fn=unexpected,
+                deadline_at=time.perf_counter() + 60.0,
+            )
+        )
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    records = _metric_records(caplog)
+    assert records == [] or all(
+        r["status"] != "deadline_exhausted" for r in records
+    )
+
+
+def test_deadline_cancels_hanging_find_as_deadline_exhaustion(caplog):
+    caplog.set_level(logging.INFO, logger=metrics.LOGGER_NAME)
+
+    async def hanging_find(body):
+        await asyncio.Event().wait()
+
+    with pytest.raises(deadline.PipelineDeadlineExhausted) as excinfo:
+        asyncio.run(
+            research.research(
+                "topic",
+                find_fn=hanging_find,
+                inspect_fn=unexpected,
+                open_fn=unexpected,
+                find_timeout=10.0,
+                deadline_at=time.perf_counter() + 0.03,
+            )
+        )
+
+    assert excinfo.value.stage == "find"
+    records = _metric_records(caplog)
+    assert [(r["stage"], r["status"]) for r in records] == [
+        ("find", "deadline_exhausted"),
+        ("research", "deadline_exhausted"),
+    ]
+    assert "topic" not in json.dumps(records)
+

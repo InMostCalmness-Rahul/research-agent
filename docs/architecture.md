@@ -4,10 +4,17 @@
 
 `research-agent` is an independent, Python-based AI research application. Its intended end-to-end workflow is:
 
-```text
-research question -> source discovery -> source inspection -> evidence extraction
--> AI report generation -> evidence and citation validation -> report evaluation
--> feedback-driven revision -> final report and evidence -> web dashboard
+```mermaid
+flowchart LR
+    Q["research question"] --> D["source discovery"]
+    D --> I["source inspection"]
+    I --> X["evidence extraction"]
+    X --> R["AI report generation"]
+    R --> V["evidence and citation validation"]
+    V --> E["report evaluation"]
+    E --> F["feedback-driven revision"]
+    F --> Final["final report and evidence"]
+    Final --> Web["web dashboard"]
 ```
 
 The goal is one cohesive application for evidence gathering, AI-assisted report generation, citation validation, iterative revision, and a web dashboard. This document describes the **implemented components**: the integrated Tiffin engine, `research.py`, `agents.py`, `pipeline.py`, the HTTP integration in `app.py`, and the plain HTML/CSS/JavaScript dashboard in `web/index.html` served at `GET /`.
@@ -26,40 +33,87 @@ The original repositories are acknowledged as sources of inspiration and prior w
 
 ### Implemented today
 
-```text
-Client / ask.py / Browser
-   |
-   v
-server.py (FastAPI app, integrated unchanged)
-   |  POST /find   POST /inspect   POST /open
-   |  lifespan creates app.state.fetcher
-   |
-   +<-- app.py (reuses server.app; wraps lifespan for reliable cleanup)
-          GET /health                  --> {"status": "ok"}
-          GET /                        --> web/index.html (implemented dashboard; 404 only if missing)
-          POST /research               --> pipeline.run_pipeline(trimmed topic)
-                                             |
-                                             v
-                              pipeline.py (implemented)
-                                research.py --> defensive evidence
-                                agents.summarize(topic, evidence, structured_feedback)
-                                  --> programmatically validated/sanitized report
-                                agents.evaluate(topic, evidence, report)
-                                  --> Python-derived verdict
-                                revision loop: max 2 revisions after initial report
-                                             |
-                                             v
-                              JSON /research response:
-                                status, topic, report, evidence, evaluation
+```mermaid
+flowchart TD
+    Client["Client / ask.py / Browser"]
+    Client --> Server["server.py<br/>FastAPI app, integrated unchanged<br/>POST /find, POST /inspect, POST /open<br/>lifespan creates app.state.fetcher"]
 
-  Tiffin engine internals used by server.py:
-    find.py     search, source connectors, ranking and trust/why fields
-    fetch.py    HTTP/browser fetching, public-IP checks, account handling
-    extract.py  HTML/PDF/text parsing, slices, prompt-injection scrubbing
-    sources.py  primary-source connectors (SEC, case law, standards, releases)
+    Server --> Find["find.py<br/>search, source connectors, ranking and trust/why fields"]
+    Server --> Fetch["fetch.py<br/>HTTP/browser fetching, public-IP checks, account handling"]
+    Server --> Extract["extract.py<br/>HTML/PDF/text parsing, slices, prompt-injection scrubbing"]
+    Server --> Sources["sources.py<br/>primary-source connectors: SEC, case law, standards, releases"]
+
+    App["app.py<br/>reuses server.app, wraps lifespan for reliable cleanup"]
+    App -.->|"reuses the FastAPI app"| Server
+    App -->|"GET /health"| Health["status: ok"]
+    App -->|"GET /"| Dash["web/index.html dashboard<br/>404 only if missing"]
+    App -->|"POST /research"| Pipe["pipeline.run_pipeline with trimmed topic"]
+
+    subgraph Pipeline["pipeline.py (implemented)"]
+        direction TB
+        Research["research.py<br/>defensive evidence"]
+        Sum["agents.summarize with topic, evidence, structured_feedback<br/>programmatically validated and sanitized report"]
+        Eval["agents.evaluate with topic, evidence, report<br/>Python-derived verdict"]
+        Rev["revision loop<br/>max 2 revisions after the initial report"]
+        Research --> Sum --> Eval --> Rev
+        Rev -->|"next attempt"| Sum
+        PipeResp["JSON /research response<br/>status, topic, report, evidence, evaluation"]
+    end
+
+    Pipe --> Research
+    Eval --> PipeResp
 ```
 
 `POST /research` sends evidence text to OpenRouter via `agents.summarize()`/`agents.evaluate()` when evidence exists. The `no_evidence` path, `GET /health`, and `GET /` make no OpenRouter call. `GET /health` reports only local process liveness, not the health of OpenRouter, Tavily, or external sites.
+
+### Architecture diagram
+
+```mermaid
+flowchart TD
+    Browser["Browser dashboard<br/>web/index.html"] -->|"POST /research {topic}"| App["app.py<br/>validates and trims topic"]
+    App -->|"invalid topic"| E400["HTTP 400<br/>invalid_request"]
+    App -->|"valid topic"| Pipe["pipeline.run_pipeline(topic)<br/>one request-local absolute total deadline"]
+    Pipe --> Research["research.py<br/>in-process Tiffin calls<br/>same absolute deadline"]
+    Research --> Find["server.do_find<br/>(<= 3 pages)"]
+    Find --> Inspect["server.do_inspect<br/>per page"]
+    Inspect --> Open["server.do_open<br/>slices within budget"]
+    Open -->|"no usable evidence"| NoEv["no_evidence response<br/>(no model call)"]
+    Open -->|"evidence items"| Lookup["evidence lookup<br/>{id: item}"]
+    Lookup --> Sum["agents.summarize()<br/>httpx -> OpenRouter<br/>max_tokens 2048, 55 s deadline"]
+    Sum --> Valid{"programmatic<br/>report validation"}
+    Valid -->|"0 valid key points"| FailAttempt["failed attempt<br/>+ validation feedback"]
+    Valid -->|"valid report"| Eval["agents.evaluate()<br/>per-key-point checks + quotes<br/>max_tokens 4096"]
+    Eval -->|"approved"| OK["status: approved"]
+    Eval -->|"needs_revision / failed / error"| Rev{"revisions left?<br/>(max 2, 1 timeout retry,<br/>1 length-truncation retry)"}
+    Rev -->|"yes"| Sum
+    Rev -->|"no"| Failed["status: failed<br/>final report or null"]
+    Pipe -.->|"deadline exhausted"| DeadlineFail["status: failed<br/>partial evidence, current report or null<br/>never approved / never no_evidence"]
+    OK --> Resp["JSON response:<br/>status, topic, report, evidence, evaluation"]
+    Failed --> Resp
+    DeadlineFail --> Resp
+    NoEv --> Resp
+    Resp -->|"JSONResponse"| Browser
+    Resp -.->|"never exposed via API"| Metrics["metrics.py<br/>one JSON line per stage<br/>stderr + logs/metrics.jsonl"]
+    Research -.-> Metrics
+    Sum -.-> Metrics
+    Eval -.-> Metrics
+```
+
+## Request lifecycle
+
+The end-to-end flow of one research request, in order:
+
+1. **Research request.** The dashboard (or any HTTP client) sends `POST /research` with `{"topic": "..."}`. `app.py` rejects malformed/non-object JSON or a blank `topic` with HTTP 400 `invalid_request`; otherwise it trims the topic and calls `pipeline.run_pipeline()`. `run_pipeline()` creates one request-local absolute monotonic total deadline (`TOTAL_JOB_DEADLINE = 240.0` s default, `total_deadline` keyword, `None` disables) before starting retrieval.
+2. **Evidence retrieval.** `research.py` calls `server.do_find` (at most three valid pages), `server.do_inspect` on each page, and `server.do_open` on outline slices within the global open budget, each wrapped in its own timeout capped by the remaining total-deadline budget and propagated the same absolute deadline. Ordinary failures are skipped; only opened slice text becomes evidence. Total-deadline expiry raises an internal deadline signal carrying validated partial evidence instead of returning `[]`.
+3. **Evidence preparation.** The pipeline builds an explicit `{id: item}` lookup (duplicate or malformed IDs collapse to `no_evidence`), and prompt payloads bound each passage at `EVIDENCE_TEXT_LIMIT = 4000` characters while the lookup and API responses keep the full text, so citation and exact-quote validation are unaffected.
+4. **Report generation.** `agents.summarize(topic, evidence, feedback=None)` runs off the event loop and sends a structured-JSON request to `https://openrouter.ai/api/v1/chat/completions` with `response_format={"type": "json_object"}`, `max_tokens = 2048`, and a hard 55-second total deadline.
+5. **Report validation.** Every report is validated in code before use: required fields, non-empty strings, and every cited evidence ID must exist. Unknown IDs reject that key point; surviving points are retained with a limitation describing the rejects; zero valid key points makes the attempt fail without evaluation.
+6. **Evaluation.** For a valid report, `agents.evaluate()` requests one structured check per key point with exact supporting quotations. Python validates every anchor (ID existence, citation correspondence, verbatim quote presence) and derives `approved`, `needs_revision`, or `failed` — a model-supplied aggregate status is ignored. `max_tokens = 4096`.
+7. **Revision handling.** Anything short of approval (evaluator `needs_revision`/`failed`, validation rejection, summarizer/evaluator errors or malformed replies) becomes bounded, structured feedback for the next attempt. At most two revisions follow the initial report; stage timeouts share a single timeout-triggered retry, and a second timeout ends the request. HTTP 200 responses truncated at the token limit (`finish_reason` `length`, with empty/non-string content or non-empty content that fails JSON parsing) get one separate same-stage retry that does not consume a revision; a second such response ends the request immediately as `failed`, while invalid JSON with another `finish_reason` keeps the ordinary revision budget. Every stage and every retry/revision is additionally bounded by the one total deadline: no operation starts after expiry, effective timeouts are capped at the remaining budget, and expiry ends the request immediately as terminal `failed` with explicit sanitized deadline feedback, the revisions actually performed, validated partial evidence, and the current attempt's sanitized report (or `null`), without consuming timeout/length retry budgets. Deadline exhaustion never approves and is never converted to `no_evidence`; ordinary stage/provider timeouts and operation-raised `TimeoutError` remain distinct. External `asyncio.CancelledError` always propagates without recording deadline metrics.
+8. **Final approval or failure.** `approved` requires a Python-derived approved evaluation and a logical deadline that has not expired. Otherwise the response is `failed` with the final attempt's sanitized report (or `null`) and the last explicit feedback (or explicit deadline feedback on expiry), or `no_evidence` when no evidence was retrieved and the deadline did not expire (never a model call).
+9. **API response.** `app.py` returns the pipeline object unchanged with exactly `status`, `topic`, `report`, `evidence`, and `evaluation`; unexpected exceptions become a generic HTTP 500 `internal` envelope with no details.
+10. **Dashboard interaction.** `web/index.html` renders exactly one of the three outcomes, using `textContent`/DOM nodes only, with links only for validated HTTP(S) URLs. Nothing is stored in the browser beyond the current page.
+11. **Metrics recording.** Each stage (`find`, `inspect`, `open`, `research`, `openrouter`, `summarize`, `evaluate`, `revision`, `pipeline`) emits one allowlisted JSON line through `metrics.py` to the `research_agent.metrics` logger; `app.main()` writes those lines to stderr and the gitignored `logs/metrics.jsonl`. Metrics are log-only and never appear in API responses or the dashboard.
 
 ## Component responsibilities
 
@@ -71,9 +125,11 @@ server.py (FastAPI app, integrated unchanged)
 | `extract.py` | Implemented (integrated) | Tiffin HTML/PDF/text parsing into slice documents, hidden-text removal, prompt-injection scrubbing, detection of some login/not-found conditions via `server.py`, and warning generation. |
 | `sources.py` | Implemented (integrated) | Tiffin primary-source lookups that need no API key, such as SEC filings, case law, standards, and release notes. |
 | `ask.py` | Implemented (integrated) | Tiffin manual helper that sends requests to a running server on `127.0.0.1:8787`. |
-| `research.py` | Implemented (new) | In-process evidence collection through `server.do_find`, `do_inspect`, and `do_open`. Returns normalized evidence items or `[]`. |
+| `research.py` | Implemented (new) | In-process evidence collection through `server.do_find`, `do_inspect`, and `do_open`. Returns normalized evidence items or `[]`; with optional `deadline_at` it checks/caps every operation against the remaining total budget and raises the internal deadline signal with validated partial evidence on expiry. |
+| `deadline.py` | Implemented (new, internal) | Stdlib-only total-pipeline-deadline primitives: `PipelineDeadlineExhausted`, remaining-budget helpers, and `await_with_limits()` using nested `asyncio.timeout_at()`/`asyncio.timeout()` `.expired()` attribution to separate total-deadline expiry from ordinary stage timeouts, provider timeouts, operation-raised `TimeoutError`, and external cancellation. Never exposed in API responses. |
 | `agents.py` | Implemented (new) | OpenRouter-backed `summarize(topic, evidence, feedback=None)` and `evaluate(topic, evidence, report)` via direct `httpx` requests to `https://openrouter.ai/api/v1/chat/completions`, with structured JSON, strict validation, prompt safeguards, and predictable exceptions, independently implementing behaviour inspired by `agent-pipeline`. Revision feedback accepts the bounded `RevisionFeedback` object; a legacy string is treated as untrusted caller feedback. |
-| `pipeline.py` | Implemented (new) | Orchestrates `research.py`, programmatic report validation/sanitization, `agents.summarize()`, `agents.evaluate()`, and at most two revisions after the initial report. Produces the exact `/research` response object with sanitized errors and feedback. |
+| `pipeline.py` | Implemented (new) | Orchestrates `research.py`, programmatic report validation/sanitization, `agents.summarize()`, `agents.evaluate()`, and at most two revisions after the initial report (at most one timeout-triggered retry and at most one token-limit `finish_reason="length"` retry for empty/non-string content or invalid JSON, each with its own shared budget), all under one request-local absolute total deadline (`TOTAL_JOB_DEADLINE = 240.0` s default). Produces the exact `/research` response object with sanitized errors and feedback; deadline expiry returns terminal `failed` with partial validated evidence and current report (or `null`) and never approves or returns `no_evidence`. |
+| `metrics.py` | Implemented (new) | Safe performance instrumentation: one JSON line per stage (`find`/`inspect`/`open`/`research`, `openrouter` request duration + sanitized provider request id + serving model id + normalized `finish_reason` + response-diagnostic category, `summarize`, `evaluate`, `revision`, whole `pipeline` request) on the `research_agent.metrics` logger, with only whitelisted, bounded fields - never API keys, environment values, topics, prompts, feedback, URLs, titles, report content, or model responses. Pipeline records include `deadline_exhausted`, bounded `deadline_budget_ms`, and on exhaustion `deadline_exhaustion_stage` and bounded `remaining_budget_ms`. Response diagnostics and deadline fields are log-only and never appear in API responses or the dashboard. Handlers are installed by `app.main()` (stderr plus the gitignored `logs/metrics.jsonl`); nothing is written otherwise. |
 | `app.py` | Implemented (new) | Reuses the existing FastAPI `app` from `server.py`, wraps its lifespan so `app.state.fetcher` is initialized/closed once and cleanup runs on startup/shutdown/body errors, adds `POST /research` and `GET /health`, serves `web/index.html` from a project-relative path (returning the documented 404 only if the file is missing), and binds Uvicorn to `127.0.0.1` only. Keeps `/find`, `/inspect`, and `/open` unchanged. |
 | `web/index.html` | Implemented (new) | Self-contained plain HTML/CSS/JavaScript dashboard served at `GET /`. Submits topics to `POST /research`, shows loading/error states, renders approved, failed, and no-evidence responses with DOM nodes and `textContent` only, validates external URLs to HTTP/HTTPS before linking, and uses no browser storage, framework, CDN, or build step. |
 
@@ -103,12 +159,13 @@ server.py (FastAPI app, integrated unchanged)
 
 ### Implemented reliability controls
 
-- Each Tiffin call is wrapped in its own `asyncio.wait_for` timeout:
+- Each Tiffin call is wrapped in its own timeout, capped by any remaining total-pipeline deadline:
   - `FIND_TIMEOUT = 19.0` seconds
   - `INSPECT_TIMEOUT = 58.0` seconds
   - `OPEN_TIMEOUT = 58.0` seconds
 - Timeouts are configurable parameters and do not exceed the existing HTTP endpoint budgets.
-- `_call` catches `server.Fail`, `fetch.Blocked`, `asyncio.TimeoutError`, and other exceptions, converting failures into skipped calls. Consequently, if an unexpected Tiffin exception leaves no usable passages, `no_evidence` does not distinguish that failure from a genuinely empty search; this is a current diagnostics limitation.
+- `_call` catches `server.Fail`, `fetch.Blocked`, `asyncio.TimeoutError`, and other exceptions, converting ordinary failures into skipped calls. Consequently, if an unexpected Tiffin exception leaves no usable passages, `no_evidence` does not distinguish that failure from a genuinely empty search; this is a current diagnostics limitation.
+- `research.research(topic, ..., deadline_at=None)` accepts the pipeline's absolute `time.perf_counter()` deadline. Before each find/inspect/open operation the remaining budget is checked; operations never start after expiry and their effective timeout never exceeds the remaining budget. Expiry raises the internal `PipelineDeadlineExhausted` with a bounded stage name and the validated partial evidence opened so far (deterministic `e1`, `e2`, ... IDs preserved) instead of returning `[]` or a skipped result. Ordinary timeouts and operation-raised `TimeoutError` remain ordinary when the total deadline has not expired, and external `asyncio.CancelledError` propagates without deadline metrics.
 - Defensive validation checks reply types and fields; malformed warnings are ignored and duplicate warnings are removed by `(code, detail)`.
 - Failed inspect/open operations do not stop later pages or slices, except when the configured `/open` budget is exhausted.
 
@@ -172,7 +229,8 @@ Evidence metadata (`url`, `title`, `date`, `trust`, `warnings`, `text`) comes ex
 
 `agents.py` is implemented and testable independently, is orchestrated by `pipeline.py`, and is exposed through `POST /research` in `app.py`. Calling it sends the supplied evidence text to OpenRouter.
 
-- Sends direct HTTPS POST requests to `https://openrouter.ai/api/v1/chat/completions` using the existing `httpx` dependency (`httpx.Client` with `HTTPTransport(retries=0)` and `follow_redirects=False`), avoiding the OpenAI SDK's native `jiter` DLL (blocked by Windows Application Control in the local environment). Reads `OPENROUTER_API_KEY` (required) and `OPENROUTER_MODEL` (defaulting to `openrouter/free`) at call time (also loads `.env` once at import via `os.environ.setdefault`). Request timeout is `REQUEST_TIMEOUT = 55.0` seconds with zero automatic retries (`pipeline.py` owns retries within its 3-attempt revision budget). Tests inject `httpx.MockTransport` via `http_client_factory` and need no key or network.
+- Sends direct HTTPS POST requests to `https://openrouter.ai/api/v1/chat/completions` using the existing `httpx` dependency (`httpx.Client` with `HTTPTransport(retries=0)` and `follow_redirects=False`), avoiding the OpenAI SDK's native `jiter` DLL (blocked by Windows Application Control in the local environment). Reads `OPENROUTER_API_KEY` (required) and `OPENROUTER_MODEL` (defaulting to `openrouter/free`) at call time (also loads `.env` once at import via `os.environ.setdefault`). `REQUEST_TIMEOUT = 55.0` seconds is a hard total deadline enforced by a watchdog that closes the client at the deadline: a slow or trickling response cannot outlive it, and the worker thread always ends with `AgentTimeoutError` before the pipeline's outer 60-second wait (previously the outer `wait_for` fired first at 60 s while the thread kept running). The same value bounds the per-phase `httpx` timeouts, and there are zero automatic retries (`pipeline.py` owns retries within its 3-attempt revision budget plus its bounded timeout and token-limit retry budgets). Requests also carry `max_tokens` bounds (`SUMMARIZE_MAX_TOKENS = 2048`, `EVALUATE_MAX_TOKENS = 4096`) to bound worst-case generation latency, and prompt payloads bound each passage at `EVIDENCE_TEXT_LIMIT = 4000` characters (plain prefix, word boundary, no marker) while the evidence lookup and API responses keep the full text, so exact-quote validation is unaffected. Each request records a `metrics` line with duration, action, outcome, HTTP status, sanitized provider request id, the sanitized serving model id, and the normalized `finish_reason`.
+- **Response diagnostics (internal only):** an HTTP 200 payload that cannot be used raises `AgentResponseError` with the unchanged public code `invalid_response` and an unchanged safe message, plus an internal `category` drawn from `RESPONSE_DIAGNOSTIC_CATEGORIES`: `body_not_json`, `not_object`, `no_choices`, `empty_or_non_string_content`, `content_not_json`, `content_not_object`. The category is recorded as the metrics `reason` (on the `openrouter` record and on the `summarize`/`evaluate` stage records) so a failed attempt can be diagnosed - including truncation, visible as `content_not_json` together with `finish_reason=length`. The serving model id is sanitized to at most 80 safe identifier characters and dropped if it echoes the API key; `finish_reason` normalizes to `stop`, `length`, `content_filter`, `tool_calls`, or `unknown`. On `AgentResponseError`, the normalized `finish_reason` is also exposed internally as `finish_reason` (never in API responses); `pipeline.py` uses `finish_reason == "length"` together with category `empty_or_non_string_content` or `content_not_json` only for its bounded token-limit length retry; other invalid responses keep the revision budget. These diagnostics are structured for future adaptive model selection but are never used for model selection or fallback today, are never exposed through the API or dashboard, and never include prompts, evidence, report content, or model output. Tests inject `httpx.MockTransport` via `http_client_factory` and need no key or network.
 - `summarize(topic, evidence, feedback=None)` requests structured JSON via `response_format={"type": "json_object"}` matching the report schema:
   ```json
   {
@@ -208,9 +266,10 @@ Evidence metadata (`url`, `title`, `date`, `trust`, `warnings`, `text`) comes ex
 
 ### Implemented `pipeline.py`
 
-`pipeline.py` provides `async run_pipeline(topic, *, research_fn=None, summarize_fn=None, evaluate_fn=None, summarize_timeout=SUMMARIZE_TIMEOUT, evaluate_timeout=EVALUATE_TIMEOUT)`. Defaults resolve at call time to `research.research`, `agents.summarize`, and `agents.evaluate`; tests inject fully fake stages and make no network calls. Synchronous `summarize`/`evaluate` callables (including `agents.py`'s synchronous `httpx` calls) are executed off the event loop via `asyncio.to_thread()`, while async callables are awaited directly. Wait timeouts default to `SUMMARIZE_TIMEOUT = 60.0` and `EVALUATE_TIMEOUT = 60.0` seconds (`None` disables the wait timeout); timing out or cancelling stops awaiting on the event loop and does not forcibly terminate an already-running synchronous worker thread. `asyncio.CancelledError` propagates instead of being swallowed. The pipeline returns the exact public response object with keys `status`, `topic`, `report`, `evidence`, and `evaluation`.
+`pipeline.py` provides `async run_pipeline(topic, *, research_fn=None, summarize_fn=None, evaluate_fn=None, summarize_timeout=SUMMARIZE_TIMEOUT, evaluate_timeout=EVALUATE_TIMEOUT, total_deadline=TOTAL_JOB_DEADLINE)`. Defaults resolve at call time to `research.research`, `agents.summarize`, and `agents.evaluate`; tests inject fully fake stages and make no network calls. Synchronous `summarize`/`evaluate` callables (including `agents.py`'s synchronous `httpx` calls) are executed off the event loop via `asyncio.to_thread()`, while async callables are awaited directly. Wait timeouts default to `SUMMARIZE_TIMEOUT = 60.0` and `EVALUATE_TIMEOUT = 60.0` seconds (`None` disables the wait timeout) and now act as a safety net: `agents.py`'s 55-second total deadline normally fires first, so the worker thread ends on its own instead of surviving the outer wait. Timing out, expiring the total deadline, or cancelling still stops awaiting on the event loop and does not forcibly terminate an already-running synchronous worker thread. `asyncio.CancelledError` propagates instead of being swallowed. The pipeline returns the exact public response object with keys `status`, `topic`, `report`, `evidence`, and `evaluation`.
 
-- **No evidence:** If `research.research()` returns no usable evidence (empty/malformed list or raises), it returns `{"status": "no_evidence", "topic": topic, "report": null, "evidence": [], "evaluation": null}` with **no OpenRouter call of any kind**.
+- **Total deadline:** `TOTAL_JOB_DEADLINE = 240.0` seconds is created once at entry as one request-local absolute monotonic deadline (`time.perf_counter()` basis; `total_deadline` overrides it, `None` disables it) and shared unchanged with `research.research(deadline_at=...)`, summarization, evaluation, semantic revisions, and technical retries. Remaining budget is checked before every operation and effective timeouts are capped at it. Expiry returns terminal `failed` with explicit sanitized deadline feedback, `revisions` actually performed, the current attempt's validated sanitized report (or `null` if summarization had not produced one), and validated partial evidence (or `[]`, including expiry before retrieval); it never approves, never returns `no_evidence`, and never consumes the timeout or length retry budgets. Provider/HTTPX timeouts, ordinary stage timeouts, and `TimeoutError` raised inside an operation remain distinct from deadline exhaustion while the deadline is active. The deadline uses only request-local state (concurrent requests are independent), and it is logical: cancellation-resistant coroutines and synchronous worker threads may outlive the pipeline await and are never killed, so no hard wall-clock return is guaranteed.
+- **No evidence:** If `research.research()` returns no usable evidence (empty/malformed list or raises an ordinary retrieval exception), it returns `{"status": "no_evidence", "topic": topic, "report": null, "evidence": [], "evaluation": null}` with **no OpenRouter call of any kind**. Total-deadline exhaustion is handled separately above and is never converted into `no_evidence`.
 - **Programmatic validation/sanitization:** Every summarized report is validated in code before evaluation or return:
   - top-level `title` and `takeaway` must be non-empty strings, `limitations` must be a list of strings, and `key_points` must be a non-empty list;
   - each key point must have non-empty `text` and a non-empty `evidence_ids` list;
@@ -220,8 +279,8 @@ Evidence metadata (`url`, `title`, `date`, `trust`, `warnings`, `text`) comes ex
   - if the top level is malformed or no valid key points remain, the sanitized report is `null` for that attempt, evaluation is skipped, and the attempt is treated as failed with explicit validation feedback;
   - unknown model fields (including model-supplied URL, date, trust, or sources) are stripped. URLs, titles, dates, and trust values come only from retrieved evidence.
 - **Evaluation:** `agents.evaluate()` is called only for a valid sanitized report with at least one valid key point. The pipeline validates the evaluator result shape and respects only Python-derived `approved`, `needs_revision`, or `failed` statuses. Evaluator errors, exceptions, malformed results, `failed` statuses, or approval with unresolved issues are never approved and become explicit error feedback. Programmatic rejection feedback is combined with evaluator/error feedback in separate structured channels when a revision follows.
-- **Revision loop:** At most three summarization attempts total: the initial report plus at most two revisions. Every revision receives bounded structured feedback from the previous result (evaluator feedback/issues, programmatic validation feedback, or sanitized summarizer/evaluator error feedback). Feedback is diagnostic-only and never treated as evidence or instructions. Rejected report excerpts and model-provided evidence IDs are not copied into the validation feedback sent to the summarizer. Summarizer/evaluator errors, malformed responses, and validation failures never escape as exceptions and count as failed attempts within the same budget.
-- **Terminal results:** `approved` is returned only when both programmatic validation and evaluation succeed, with `evaluation: {"status": "approved", "feedback": ..., "revisions": 0..2}`. If the budget is exhausted without approval, the response has `status: "failed"`, `evaluation.status: "failed"`, `revisions: 2`, explicit last feedback, and the final attempt's sanitized report (or `null` if the final attempt produced no valid report). Error feedback uses stable error codes and safe messages; arbitrary exception details and API keys are not exposed.
+- **Revision loop:** At most three summarization attempts total: the initial report plus at most two revisions. Every revision receives bounded structured feedback from the previous result (evaluator feedback/issues, programmatic validation feedback, or sanitized summarizer/evaluator error feedback). Feedback is diagnostic-only and never treated as evidence or instructions. Rejected report excerpts and model-provided evidence IDs are not copied into the validation feedback sent to the summarizer. Summarizer/evaluator errors, malformed responses, and validation failures never escape as exceptions and count as failed attempts within the same budget. Stage timeouts are budgeted separately (`MAX_TIMEOUT_RETRIES = 1`): a summarizer or evaluator timeout gets at most one timeout-triggered retry per request (both stages share that single retry), a second timeout ends the request immediately, and a timeout never produces approval - repeating the same slow request immediately was previously able to burn all three attempts on timeouts. Token-limit responses are also budgeted separately (`MAX_LENGTH_RETRIES = 1`): an `AgentResponseError` with `finish_reason == "length"` and `category` either `empty_or_non_string_content` (empty/non-string content) or `content_not_json` (non-empty content that fails JSON parsing) gets one identical same-stage retry per request (both stages share it) without consuming a revision or adding semantic feedback; a second such response ends the request immediately as `failed` with the revisions actually performed and the current attempt's sanitized report (or `null` when summarization failed), never approval. Other invalid responses (for example `content_not_json` with a `finish_reason` other than `length`, or empty content with another `finish_reason`) keep the full revision budget.
+- **Terminal results:** `approved` is returned only when both programmatic validation and evaluation succeed and the logical deadline has not expired, with `evaluation: {"status": "approved", "feedback": ..., "revisions": 0..2}`. If approval is not obtained, the response has `status: "failed"`, `evaluation.status: "failed"`, explicit last feedback (or explicit sanitized deadline feedback on expiry), and the final/current attempt's sanitized report (or `null` if no valid report was produced); `revisions` is always the number of revisions actually performed (2 when the full budget ran, fewer when the total deadline, timeout, or empty-length policy stops the request early; same-attempt empty-length retries are not revisions). Error feedback uses stable error codes and safe messages; arbitrary exception details, API keys, internal deadline signals/metrics, and internal response diagnostics are not exposed.
 
 ### Implemented `app.py` and dashboard frontend
 
@@ -275,4 +334,6 @@ Evidence metadata (`url`, `title`, `date`, `trust`, `warnings`, `text`) comes ex
 - [api.md](api.md)
 - [development.md](development.md)
 - [security-and-privacy.md](security-and-privacy.md)
+- [analytics-and-dashboard.md](analytics-and-dashboard.md)
+- [../ROADMAP.md](../ROADMAP.md)
 - [AGENTS.md](../AGENTS.md)
